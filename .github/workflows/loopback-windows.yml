@@ -1,0 +1,152 @@
+name: RustDesk loopback GameStream (Windows x64)
+
+on:
+  push:
+    branches: [feat/loopback-gamestream]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loopback-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+# Use the Windows x64 toolchain and vcpkg baseline from flutter-build.yml.
+env:
+  RUST_VERSION: '1.75'
+  FLUTTER_VERSION: '3.24.5'
+  LLVM_VERSION: '15.0.6'
+  VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+
+jobs:
+  generate-bridge:
+    if: github.ref == 'refs/heads/feat/loopback-gamestream'
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+      default-bridge-only: true
+
+  build-windows-x64:
+    needs: generate-bridge
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore generated bridge
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Install the pinned RustDesk x64 Flutter engine
+        shell: pwsh
+        run: |
+          flutter precache --windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $env:RUNNER_TEMP 'windows-x64-release.zip'
+          $staging = Join-Path $env:RUNNER_TEMP 'rustdesk-flutter-engine'
+          $engine = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+          if (-not (Test-Path -LiteralPath $engine -PathType Container)) { throw "Flutter engine directory is missing: $engine" }
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') {
+            throw 'windows-x64-release.zip: SHA-256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $staging
+          Copy-Item -Path "$staging/*" -Destination $engine -Recurse -Force
+
+      - name: Apply the Flutter 3.24 dropdown patch
+        shell: bash
+        run: git -C "$FLUTTER_ROOT" apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Restore the Windows x64 vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: '"$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"'
+
+      - name: Build the Windows Flutter release directory
+        run: python ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+
+      - name: Run the Windows loopback_gamestream unit tests
+        shell: bash
+        run: |
+          features=$(python ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
+          cargo test --locked --release --lib --features "$features" loopback_gamestream::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/loopback-gamestream-tests.log"
+          # Cargo succeeds if a filter matches zero tests; ensure the suite actually ran.
+          grep -Eq '^test loopback_gamestream::tests::[^ ]+ \.\.\. ok' "$RUNNER_TEMP/loopback-gamestream-tests.log"
+
+      - name: Verify the unpacked program and its runtime payload
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:GITHUB_WORKSPACE 'flutter/build/windows/x64/runner/Release'
+          $required = @('rustdesk.exe', 'librustdesk.dll', 'flutter_windows.dll', 'dylib_virtual_display.dll', 'data/icudtl.dat', 'data/app.so')
+          foreach ($entry in $required) {
+            $path = Join-Path $release $entry
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+              throw "Missing or empty release payload: $entry"
+            }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $release 'data/flutter_assets') -PathType Container)) {
+            throw 'Missing Flutter assets'
+          }
+          $stdout = Join-Path $env:RUNNER_TEMP 'rustdesk-loopback-help.log'
+          $stderr = Join-Path $env:RUNNER_TEMP 'rustdesk-loopback-help.err'
+          $process = Start-Process -FilePath (Join-Path $release 'rustdesk.exe') -WorkingDirectory $release -ArgumentList '--loopback-gamestream', '--help' -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          if (-not $process.WaitForExit(15000)) {
+            Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+            throw 'RustDesk loopback help did not exit'
+          }
+          if ($process.ExitCode -ne 0 -or -not (Select-String -LiteralPath $stdout -SimpleMatch -Pattern '--loopback-gamestream probe' -Quiet)) {
+            Get-Content -LiteralPath $stderr
+            throw "Unpacked RustDesk did not reach the loopback help command (exit $($process.ExitCode))"
+          }
+
+      - name: Upload the unpackable Windows development bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-loopback-windows-x64
+          path: flutter/build/windows/x64/runner/Release/
+          if-no-files-found: error
+          retention-days: 14
