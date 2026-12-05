@@ -71,6 +71,10 @@ use std::{
     },
 };
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[path = "loopback_ingest.rs"]
+mod loopback_ingest;
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -104,6 +108,8 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    loopback_ingest: loopback_ingest::Ingest,
 }
 
 #[derive(Default)]
@@ -158,6 +164,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            loopback_ingest: Default::default(),
         }
     }
 
@@ -248,6 +256,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handle_disconnected(round);
                     return;
                 }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                {
+                    self.loopback_ingest = loopback_ingest::Ingest::for_transport(
+                        &self.handler.get_id(),
+                        self.handler.is_default(),
+                        is_secured,
+                        pk.as_deref(),
+                    );
+                }
                 self.handler.update_direct(Some(direct));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
@@ -306,7 +323,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        if !self.handle_msg_from_peer(bytes, &mut peer, round).await {
                                             break
                                         }
                                     }
@@ -425,6 +442,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                self.loopback_ingest.shutdown().await;
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -757,6 +776,8 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::Close => {
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                self.loopback_ingest.stop();
                 self.send_close_reason(peer, "").await;
                 return false;
             }
@@ -828,6 +849,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.initial_clipboard_pending = false;
                     }
                     Some(message::Union::Misc(misc)) => match misc.union {
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        Some(misc::Union::SwitchDisplay(ref display)) => {
+                            self.loopback_ingest.stop_if_switched(display.display);
+                        }
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        Some(misc::Union::CaptureDisplays(ref displays)) => {
+                            self.loopback_ingest.stop_if_capture_changed(displays);
+                        }
                         Some(misc::Union::Option(ref option)) => {
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
@@ -1693,10 +1722,14 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream, _round: u32) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    if self.is_connected {
+                        self.loopback_ingest.offer_video(&vf);
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
@@ -1749,6 +1782,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     .union
                 {
                     Some(login_response::Union::Error(err)) => {
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        self.loopback_ingest.stop_if_active();
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -1756,6 +1791,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        let ingest_display = self.loopback_ingest.login_display(&pi);
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -1821,6 +1858,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        self.loopback_ingest.start_after_login(
+                            ingest_display,
+                            &self.handler.connection_round_state,
+                            _round,
+                        );
                     }
                     _ => {}
                 },
@@ -2330,6 +2373,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        self.loopback_ingest.stop_if_switched(s.display);
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();

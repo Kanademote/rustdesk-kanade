@@ -46,7 +46,7 @@ is paired only to this loopback host, and that its GUI is closed.
 This command never pairs automatically. It verifies Sunshine TCP ownership,
 not the endpoint ultimately selected by Moonlight.";
 const CONFIRM_PROFILE: &str = "--confirm-isolated-profile";
-const DEFAULT_PORT: u16 = 47989;
+pub(crate) const DEFAULT_PORT: u16 = 47989;
 const MAX_SERVERINFO_BYTES: usize = 32 * 1024;
 const MAX_TCP_TABLE_BYTES: u32 = 16 * 1024 * 1024;
 const LOOPBACK_MARKER: &str = "<LoopbackGameStream>1</LoopbackGameStream>";
@@ -68,9 +68,7 @@ struct Ports {
 
 impl Ports {
     fn new(http: u16) -> ResultType<Self> {
-        if !(1029..=65514).contains(&http) {
-            bail!("GameStream base port must be 1029 through 65514");
-        }
+        validate_base_port(http)?;
         Ok(Self {
             http,
             https: http - 5,
@@ -117,7 +115,14 @@ impl Options {
     }
 }
 
-fn decimal<T: std::str::FromStr>(value: &OsStr) -> Option<T> {
+pub(crate) fn validate_base_port(port: u16) -> ResultType<()> {
+    if !(1029..=65514).contains(&port) {
+        bail!("GameStream base port must be 1029 through 65514");
+    }
+    Ok(())
+}
+
+pub(crate) fn decimal<T: std::str::FromStr>(value: &OsStr) -> Option<T> {
     let value = value.to_str()?;
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -227,7 +232,7 @@ fn is_local_disk_path(path: &Path) -> bool {
     matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE)
 }
 
-fn trusted_exe(path: &Path) -> ResultType<PathBuf> {
+pub(crate) fn trusted_exe(path: &Path) -> ResultType<PathBuf> {
     if !is_local_disk_path(path) {
         bail!("Expected an absolute path on a local fixed or removable drive");
     }
@@ -244,6 +249,18 @@ fn trusted_exe(path: &Path) -> ResultType<PathBuf> {
             "Expected an existing .exe on a local drive: {}",
             path.display()
         );
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn trusted_state_dir(path: &Path) -> ResultType<PathBuf> {
+    if !is_local_disk_path(path) {
+        bail!("Expected an absolute state directory on a local fixed or removable drive");
+    }
+    let canonical =
+        fs::canonicalize(path).context("Cannot resolve the Sunshine state directory")?;
+    if !is_local_disk_path(&canonical) || !canonical.is_dir() {
+        bail!("Expected an existing Sunshine state directory on a local drive");
     }
     Ok(canonical)
 }

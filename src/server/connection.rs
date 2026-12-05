@@ -75,6 +75,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod rdm_capture;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -443,6 +445,8 @@ pub struct Connection {
     file_remove_log_control: FileRemoveLogControl,
     last_supported_encoding: Option<SupportedEncoding>,
     services_subed: bool,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    rdm_capture: Option<rdm_capture::Capture>,
     delayed_read_dir: Option<(String, bool)>,
     #[cfg(target_os = "macos")]
     retina: Retina,
@@ -655,6 +659,8 @@ impl Connection {
             file_remove_log_control: FileRemoveLogControl::new(id),
             last_supported_encoding: None,
             services_subed: false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            rdm_capture: None,
             delayed_read_dir: None,
             #[cfg(target_os = "macos")]
             retina: Retina::default(),
@@ -1095,7 +1101,27 @@ impl Connection {
                         break;
                     }
                 }
+                frame = async {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if let Some(capture) = conn.rdm_capture.as_mut() {
+                        return capture.next().await;
+                    }
+                    std::future::pending::<Option<Message>>().await
+                } => {
+                    let Some(msg) = frame else {
+                        conn.on_close("Private desktop capture stopped", false).await;
+                        break;
+                    };
+                    if let Err(err) = conn.stream.send(&msg).await {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                },
                 Some((instant, value)) = rx_video.recv() => {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if conn.rdm_capture.is_some() && matches!(value.union, Some(message::Union::VideoFrame(_))) {
+                        continue;
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
@@ -2214,6 +2240,12 @@ impl Connection {
             };
             match displays_on_login {
                 Err(err) => {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if rdm_capture::Capture::selected(self) {
+                        self.send_login_error("Private capture primary display unavailable")
+                            .await;
+                        return false;
+                    }
                     res.set_error(format!("{}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
@@ -2239,6 +2271,32 @@ impl Connection {
                         })
                         .into();
                     }
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if rdm_capture::Capture::selected(self) {
+                        if !self.stream.is_secured() || self.privacy_preparation.is_some() {
+                            self.send_login_error(
+                                "Private capture requires a secure desktop session",
+                            )
+                            .await;
+                            return false;
+                        }
+                        match rdm_capture::Capture::prepare(
+                            self.display_idx,
+                            pi.displays.get(self.display_idx),
+                        )
+                        .await
+                        {
+                            Ok(capture) => self.rdm_capture = Some(capture),
+                            Err(e) => {
+                                log::warn!("Private capture not available: {e}");
+                                self.send_login_error("Private desktop capture unavailable")
+                                    .await;
+                                return false;
+                            }
+                        }
+                        platform_additions.insert("sunshine_h264_capture".into(), json!(true));
+                        pi.platform_additions = Value::Object(platform_additions).to_string();
+                    }
                     res.set_peer_info(pi);
                     sub_service = true;
 
@@ -2258,6 +2316,16 @@ impl Connection {
         }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.rdm_capture.is_some() {
+            if let Err(e) = self.stream.send(&msg_out).await {
+                log::warn!("Private capture login response failed: {e}");
+                return false;
+            }
+        } else {
+            self.send(msg_out).await;
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
         self.send(msg_out).await;
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
@@ -2353,6 +2421,11 @@ impl Connection {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let _h = try_start_record_cursor_pos();
                 self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if let Some(capture) = self.rdm_capture.as_mut() {
+                    capture.subscribe(&mut s, self.inner.clone(), &noperms);
+                    return;
+                }
                 s.try_add_monitor_service(self.display_idx);
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
             }
@@ -4681,6 +4754,13 @@ impl Connection {
 
     async fn handle_switch_display(&mut self, s: SwitchDisplay) {
         let display_idx = s.display as usize;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(capture) = self.rdm_capture.as_mut() {
+            if self.display_idx != display_idx {
+                capture.revoke();
+            }
+            return;
+        }
         if self.display_idx != display_idx {
             if let Some(server) = self.server.upgrade() {
                 if !self.switch_display_to(display_idx, server.clone()) {
@@ -4783,6 +4863,17 @@ impl Connection {
     }
 
     async fn capture_displays(&mut self, add: &[usize], sub: &[usize], set: &[usize]) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(capture) = self.rdm_capture.as_mut() {
+            // This source supports only an unambiguous subscription to the original primary.
+            if !(sub.is_empty()
+                && ((add == [self.display_idx] && set.is_empty())
+                    || (add.is_empty() && set == [self.display_idx])))
+            {
+                capture.revoke();
+            }
+            return;
+        }
         let video_source = self.video_source();
         let source_count = Self::video_source_count(video_source);
         // Only add/set can create services; sub only narrows existing subscriptions.
@@ -5283,6 +5374,10 @@ impl Connection {
             return;
         }
 
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(capture) = self.rdm_capture.as_mut() {
+            capture.revoke();
+        }
         #[cfg(windows)]
         let prepared_display = match self.poll_privacy_preparation(&impl_key) {
             Ok(std::task::Poll::Pending) => return,
@@ -5453,6 +5548,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.rdm_capture.take();
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call

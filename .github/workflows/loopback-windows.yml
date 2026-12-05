@@ -113,9 +113,12 @@ jobs:
         shell: bash
         run: |
           features=$(python ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
-          cargo test --locked --release --lib --features "$features" loopback_gamestream::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/loopback-gamestream-tests.log"
-          # Cargo succeeds if a filter matches zero tests; ensure the suite actually ran.
-          grep -Eq '^test loopback_gamestream::tests::[^ ]+ \.\.\. ok' "$RUNNER_TEMP/loopback-gamestream-tests.log"
+          set -euo pipefail
+          for suite in loopback_gamestream::tests client::io_loop::loopback_ingest::tests server::connection::rdm_capture::tests; do
+            cargo test --locked --release --lib --features "$features" "$suite::" -- --test-threads=1 | tee "$RUNNER_TEMP/loopback-gamestream-tests.log"
+            # Cargo succeeds even if the requested test module was not compiled.
+            grep -Eq "^test $suite::[^ ]+ [.][.][.] ok$" "$RUNNER_TEMP/loopback-gamestream-tests.log"
+          done
 
       - name: Verify the unpacked program and its runtime payload
         shell: pwsh
