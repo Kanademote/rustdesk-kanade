@@ -148,7 +148,7 @@ mod desktop {
             let mut bytes = 0;
             let ok = GetUserObjectInformationW(
                 desktop.cast(),
-                UOI_NAME,
+                UOI_NAME as i32,
                 name.as_mut_ptr().cast(),
                 std::mem::size_of_val(&name) as _,
                 &mut bytes,
