@@ -585,7 +585,7 @@ async fn run_negotiated(
     // Do not abandon a potentially in-flight CreateProcess. Take ownership, then reap on
     // cancellation; the same process lease prevents a second launch during reconnect.
     let mut player = crate::streaming_control::launch_player(pid, port).await?;
-    let result = tokio::select! {
+    let result: std::io::Result<()> = tokio::select! {
         biased;
         _ = &mut cancel => Ok(()),
         _ = wait_for_stale_round(&round_state, round) => Ok(()),
