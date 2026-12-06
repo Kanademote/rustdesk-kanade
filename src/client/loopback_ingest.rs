@@ -17,7 +17,9 @@ use hbb_common::{
 use std::{
     collections::VecDeque,
     env,
-    path::PathBuf,
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf, Prefix},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -243,6 +245,26 @@ fn required_path(name: &str) -> ResultType<PathBuf> {
         .ok_or_else(|| anyhow!("Missing {name}"))
 }
 
+// Sunshine's state-directory parser requires an ordinary drive path, not the
+// verbatim spelling returned by Windows canonicalize(). Never pass an unchecked alias.
+fn sunshine_state_arg(canonical: &Path) -> ResultType<PathBuf> {
+    let arg = match canonical.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(_) => {
+                let wide: Vec<_> = canonical.as_os_str().encode_wide().skip(4).collect();
+                PathBuf::from(OsString::from_wide(&wide))
+            }
+            Prefix::Disk(_) => canonical.to_path_buf(),
+            _ => bail!("Expected a local drive path for Sunshine state"),
+        },
+        _ => bail!("Expected an absolute drive path for Sunshine state"),
+    };
+    if !arg.is_absolute() || loopback_gamestream::trusted_state_dir(&arg)? != canonical {
+        bail!("Ordinary Sunshine state path does not resolve to the verified directory");
+    }
+    Ok(arg)
+}
+
 fn child_command() -> ResultType<Command> {
     let exe = loopback_gamestream::trusted_exe(&required_path(EXE_ENV)?)?;
     let state = loopback_gamestream::trusted_state_dir(&required_path(STATE_ENV)?)?;
@@ -268,7 +290,7 @@ fn child_command() -> ResultType<Command> {
     command
         .current_dir(working_dir)
         .arg("--loopback-gamestream-ingest")
-        .arg(state)
+        .arg(sunshine_state_arg(&state)?)
         .arg(port.to_string())
         .env_remove(PEER_ENV)
         .env_remove(EXE_ENV)
@@ -569,6 +591,16 @@ mod tests {
     ];
     const DELTA: &[u8] = &[0, 0, 1, 0x41, 0x11, 0x22];
     const IDR_ONLY: &[u8] = &[0, 0, 1, 0x65, 0x11, 0x22];
+
+    #[test]
+    fn sunshine_receives_the_verified_state_directory_without_a_verbatim_prefix() {
+        let canonical = loopback_gamestream::trusted_state_dir(&env::temp_dir()).unwrap();
+        let arg = sunshine_state_arg(&canonical).unwrap();
+        assert!(
+            matches!(arg.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        );
+        assert_eq!(std::fs::canonicalize(arg).unwrap(), canonical);
+    }
 
     #[test]
     fn requires_intended_authenticated_desktop_and_exact_boolean_marker() {
