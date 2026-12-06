@@ -258,12 +258,31 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                 {
-                    self.loopback_ingest = loopback_ingest::Ingest::for_transport(
-                        &self.handler.get_id(),
-                        self.handler.is_default(),
-                        is_secured,
-                        pk.as_deref(),
-                    );
+                    let id = self.handler.get_id();
+                    let desktop = self.handler.is_default();
+                    let streaming = self.handler.lc.read().unwrap().streaming_moonlight;
+                    if streaming {
+                        if loopback_ingest::eligible_peer(
+                            &id,
+                            &id,
+                            desktop,
+                            is_secured,
+                            pk.as_deref(),
+                        ) {
+                            // Owned by this transport, not the shared UI session across reconnects.
+                            self.trusted_device.streaming_nonce =
+                                hbb_common::rand::random::<u64>().max(1);
+                        } else {
+                            self.streaming_notice("Moonlight streaming requires an encrypted desktop session with a verified RustDesk ID.");
+                        }
+                    } else {
+                        self.loopback_ingest = loopback_ingest::Ingest::for_transport(
+                            &id,
+                            desktop,
+                            is_secured,
+                            pk.as_deref(),
+                        );
+                    }
                 }
                 self.handler.update_direct(Some(direct));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
@@ -1722,6 +1741,12 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn streaming_notice(&self, notice: &str) {
+        self.handler
+            .msgbox("custom-error-streaming", "Moonlight streaming", notice, "");
+    }
+
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream, _round: u32) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
@@ -1779,20 +1804,45 @@ impl<T: InvokeUiSession> Remote<T> {
                     .trusted_device
                     .respond(lr, &self.handler)
                     .await
-                    .union
                 {
-                    Some(login_response::Union::Error(err)) => {
+                    LoginResponse {
+                        union: Some(login_response::Union::Error(err)),
+                        ..
+                    } => {
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                         self.loopback_ingest.stop_if_active();
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
                     }
-                    Some(login_response::Union::PeerInfo(pi)) => {
+                    LoginResponse {
+                        union: Some(login_response::Union::PeerInfo(pi)),
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        streaming_ack,
+                        ..
+                    } => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                         let ingest_display = self.loopback_ingest.login_display(&pi);
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        let streaming_display = if !self.is_connected
+                            && self.trusted_device.streaming_nonce != 0
+                        {
+                            match loopback_ingest::negotiated_display(
+                                self.trusted_device.streaming_nonce,
+                                streaming_ack.as_ref(),
+                                &pi,
+                            ) {
+                                Ok(display) => Some(display),
+                                Err(notice) => {
+                                    self.streaming_notice(notice);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -1859,11 +1909,30 @@ impl<T: InvokeUiSession> Remote<T> {
 
                         self.is_connected = true;
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        self.loopback_ingest.start_after_login(
-                            ingest_display,
-                            &self.handler.connection_round_state,
-                            _round,
-                        );
+                        {
+                            if let Some(display) = streaming_display {
+                                let handler = self.handler.clone();
+                                self.loopback_ingest.start_negotiated(
+                                    display,
+                                    &self.handler.connection_round_state,
+                                    _round,
+                                    move |notice| {
+                                        handler.msgbox(
+                                            "custom-error-streaming",
+                                            "Moonlight streaming",
+                                            notice,
+                                            "",
+                                        )
+                                    },
+                                );
+                            } else if self.trusted_device.streaming_nonce == 0 {
+                                self.loopback_ingest.start_after_login(
+                                    ingest_display,
+                                    &self.handler.connection_round_state,
+                                    _round,
+                                );
+                            }
+                        }
                     }
                     _ => {}
                 },

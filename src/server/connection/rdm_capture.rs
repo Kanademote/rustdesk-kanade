@@ -75,8 +75,12 @@ mod desktop {
     use base::message_proto::{DisplayInfo, Message};
     use hbb_common::{
         anyhow::{ensure, Context},
+        config::Config,
         log,
-        tokio::{self, process::Command, sync::mpsc, task::JoinHandle, time},
+        tokio::{
+            self, net::windows::named_pipe::NamedPipeClient, process::Command, sync::mpsc,
+            task::JoinHandle, time,
+        },
         ResultType,
     };
     use std::{
@@ -101,6 +105,53 @@ mod desktop {
 
     const PEER: &str = "RUSTDESK_CAPTURE_PEER";
     const EXE: &str = "RUSTDESK_CAPTURE_SUNSHINE";
+    const STREAMING_POLICY: &str = "streaming-allow-capture";
+
+    fn exact_installed_server() -> bool {
+        use windows_service::{
+            service::{ServiceAccess, ServiceState},
+            service_manager::{ServiceManager, ServiceManagerAccess},
+        };
+        if !crate::is_server() || !std::env::args_os().skip(1).eq(["--server"]) {
+            return false;
+        }
+        let installed_image = || -> ResultType<PathBuf> {
+            let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+            let service = scm.open_service(
+                crate::get_app_name(),
+                ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS,
+            )?;
+            ensure!(
+                service.query_status()?.current_state == ServiceState::Running,
+                "RustDesk service is not running"
+            );
+            let config = service.query_config()?;
+            let command = config
+                .executable_path
+                .to_str()
+                .context("Invalid service command")?;
+            // The installer registers this exact form; never use PATH or a user config.
+            let image = command
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix("\" --service"))
+                .context("Unexpected RustDesk service command")?;
+            let image = std::path::Path::new(image);
+            ensure!(
+                image.is_absolute(),
+                "RustDesk service image must be absolute"
+            );
+            Ok(std::fs::canonicalize(image)?)
+        };
+        matches!((installed_image(), std::env::current_exe().and_then(std::fs::canonicalize)), (Ok(installed), Ok(running)) if running == installed)
+    }
+
+    fn negotiated_process() -> bool {
+        match platform::is_process_running_as_system(std::process::id()) {
+            Ok(false) => interactive_process(),
+            Ok(true) => exact_installed_server(),
+            _ => false,
+        }
+    }
 
     fn interactive_process() -> bool {
         let mut sid = [0u32; 17]; // SECURITY_MAX_SID_SIZE = 68 bytes.
@@ -162,6 +213,7 @@ mod desktop {
     struct Source {
         index: usize,
         name: String,
+        negotiated: bool,
     }
 
     fn primary(d: &DisplayInfo) -> bool {
@@ -173,12 +225,18 @@ mod desktop {
             display_service::get_display_info(self.index)
                 .is_some_and(|d| primary(&d) && d.name == self.name)
                 && unlocked_desktop()
+                && (!self.negotiated || Capture::policy_enabled())
         }
+    }
+
+    enum Launch {
+        Legacy(PathBuf),
+        Negotiated(NamedPipeClient),
     }
 
     pub(in crate::server::connection) struct Capture {
         source: Source,
-        launch: Option<(PathBuf, mpsc::Sender<Message>)>,
+        launch: Option<(Launch, mpsc::Sender<Message>)>,
         frames: mpsc::Receiver<Message>,
         live: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
@@ -189,6 +247,7 @@ mod desktop {
             conn.authorized
                 && conn.is_authed_remote_conn()
                 && !conn.from_switch
+                && !conn.requested_streaming()
                 && !conn.lr.my_id.is_empty()
                 && env::var(PEER).is_ok_and(|id| id == conn.lr.my_id)
         }
@@ -203,6 +262,7 @@ mod desktop {
             let source = Source {
                 index,
                 name: d.name.clone(),
+                negotiated: false,
             };
             let exe = PathBuf::from(env::var_os(EXE).context("Missing local Sunshine path")?);
             let exe = tokio::task::spawn_blocking(move || {
@@ -216,14 +276,49 @@ mod desktop {
                 trusted_exe(&exe)
             })
             .await??;
+            Ok(Self::new(source, Launch::Legacy(exe)))
+        }
+
+        pub(in crate::server::connection) fn policy_enabled() -> bool {
+            Config::get_option(STREAMING_POLICY) == "Y"
+        }
+
+        pub(in crate::server::connection) async fn prepare_negotiated(
+            index: usize,
+            display: Option<&DisplayInfo>,
+        ) -> ResultType<Self> {
+            let d = display
+                .filter(|d| primary(d))
+                .context("No matching primary display")?;
+            let source = Source {
+                index,
+                name: d.name.clone(),
+                negotiated: true,
+            };
+            let process_ok = tokio::task::spawn_blocking(|| {
+                base::platform::windows::is_windows_version_or_greater(6, 2, 0, 0, 0)
+                    && negotiated_process()
+                    && unlocked_desktop()
+            })
+            .await?;
+            ensure!(
+                process_ok && source.allowed(),
+                "Capture requires an approved unlocked physical desktop"
+            );
+            let pipe = crate::streaming_control::open_capture(&source.name).await?;
+            ensure!(source.allowed(), "Capture permission revoked");
+            Ok(Self::new(source, Launch::Negotiated(pipe)))
+        }
+
+        fn new(source: Source, launch: Launch) -> Self {
             let (tx, frames) = mpsc::channel(2);
-            Ok(Self {
+            Self {
                 source,
-                launch: Some((exe, tx)),
+                launch: Some((launch, tx)),
                 frames,
                 live: Arc::new(AtomicBool::new(true)),
                 worker: None,
-            })
+            }
         }
 
         pub(in crate::server::connection) fn subscribe(
@@ -232,7 +327,7 @@ mod desktop {
             conn: ConnInner,
             noperms: &[&str],
         ) {
-            let Some((exe, tx)) = self.launch.take() else {
+            let Some((launch, tx)) = self.launch.take() else {
                 return;
             };
             for (name, service) in &s.services {
@@ -244,11 +339,19 @@ mod desktop {
             let source = self.source.clone();
             let live = self.live.clone();
             self.worker = Some(tokio::spawn(async move {
-                if let Err(e) = pump(exe, &source, &tx).await {
+                let result = match launch {
+                    Launch::Legacy(exe) => pump(exe, &source, &tx).await,
+                    Launch::Negotiated(pipe) => pump_negotiated(pipe, &source, &tx).await,
+                };
+                if let Err(e) = result {
                     log::warn!("Private desktop capture stopped: {e}");
                 }
                 live.store(false, Ordering::Release);
             }));
+        }
+
+        pub(in crate::server::connection) fn negotiated_permission_revoked(&self) -> bool {
+            self.source.negotiated && !self.source.allowed()
         }
 
         pub(in crate::server::connection) async fn next(&mut self) -> Option<Message> {
@@ -286,6 +389,32 @@ mod desktop {
             "Capture working directory must resolve to the executable directory"
         );
         Ok(cwd)
+    }
+
+    async fn pump_negotiated(
+        mut pipe: NamedPipeClient,
+        source: &Source,
+        tx: &mpsc::Sender<Message>,
+    ) -> ResultType<()> {
+        ensure!(source.allowed(), "Capture permission revoked");
+        let display = i32::try_from(source.index)?;
+        let forward = async {
+            loop {
+                let msg = read_frame(&mut pipe, display).await?;
+                tx.send(msg).await.context("Capture subscription closed")?;
+            }
+        };
+        // Do not cancel a partial frame on a policy tick. Stop the whole pipe on revocation.
+        tokio::pin!(forward);
+        let mut guard = time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                biased;
+                _ = guard.tick() => ensure!(source.allowed(), "Capture source or policy revoked"),
+                _ = tx.closed() => return Ok(()),
+                result = &mut forward => return result,
+            }
+        }
     }
 
     async fn pump(exe: PathBuf, source: &Source, tx: &mpsc::Sender<Message>) -> ResultType<()> {

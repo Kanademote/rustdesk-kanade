@@ -993,7 +993,10 @@ impl InvokeUiSession for FlutterHandler {
     fn on_connected(&self, _conn_type: ConnType) {}
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
-        if msgtype == "custom-error-trusted-device" {
+        if matches!(
+            msgtype,
+            "custom-error-trusted-device" | "custom-error-streaming"
+        ) {
             const ERROR_DURATION_MS: u32 = 10_000;
             self.push_event(
                 "toast",
@@ -1381,7 +1384,7 @@ pub fn session_add(
     );
 
     let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
 
     Ok(session)
 }
@@ -2283,19 +2286,30 @@ pub mod sessions {
     }
 
     #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
-            .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
-            .or_insert(session)
-            .ui_handler
-            .session_handlers
-            .write()
-            .unwrap()
-            .insert(session_id, Default::default());
+    pub fn insert_session(
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        let streaming = session.lc.read().unwrap().streaming_moonlight;
+        {
+            let mut sessions = SESSIONS.write().unwrap();
+            let session = sessions
+                .entry((session.get_id(), conn_type))
+                .or_insert(session);
+            if session.lc.read().unwrap().streaming_moonlight != streaming {
+                bail!("Moonlight streaming preference changed. Disconnect the existing session and reconnect.");
+            }
+            session
+                .ui_handler
+                .session_handlers
+                .write()
+                .unwrap()
+                .insert(session_id, Default::default());
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(())
     }
 
     #[inline]

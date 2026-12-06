@@ -80,6 +80,10 @@ jobs:
         working-directory: flutter
         run: flutter pub get --enforce-lockfile
 
+      - name: Test streaming path editor
+        working-directory: flutter
+        run: flutter test --no-pub test/streaming_program_path_test.dart
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -114,11 +118,13 @@ jobs:
         run: |
           features=$(python ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
           set -euo pipefail
-          for suite in loopback_gamestream::tests client::io_loop::loopback_ingest::tests server::connection::rdm_capture::tests; do
+          for suite in streaming_control::tests loopback_gamestream::tests client::io_loop::loopback_ingest::tests server::connection::rdm_capture::tests; do
             cargo test --locked --release --lib --features "$features" "$suite::" -- --test-threads=1 | tee "$RUNNER_TEMP/loopback-gamestream-tests.log"
             # Cargo succeeds even if the requested test module was not compiled.
             grep -Eq "^test $suite::[^ ]+ [.][.][.] ok$" "$RUNNER_TEMP/loopback-gamestream-tests.log"
           done
+          cargo test --locked --release --lib --features "$features" login_scope_does_not_acquire_or_change_streaming_on_retry -- --test-threads=1 | tee "$RUNNER_TEMP/loopback-login.log"
+          grep -E 'login_scope_does_not_acquire_or_change_streaming_on_retry [.][.][.] ok' "$RUNNER_TEMP/loopback-login.log"
 
       - name: Verify the unpacked program and its runtime payload
         shell: pwsh

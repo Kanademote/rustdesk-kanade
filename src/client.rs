@@ -93,6 +93,9 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+pub(crate) const STREAMING_VERSION: u32 = 1;
+pub(crate) const STREAMING_PREFERENCE: &str = "streaming-moonlight";
+
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]
@@ -2838,6 +2841,8 @@ pub struct LoginConfigHandler {
     password: Vec<u8>, // remember password for reconnect
     pub remember: bool,
     login_method: login_method::LoginMethod,
+    // Frozen when creating a session; a setting change does not reconfigure a live round.
+    pub(crate) streaming_moonlight: bool,
     config: PeerConfig,
     pub port_forward: (String, i32),
     /// This login's `multiplex`, filled with `port_forward` under the turn
@@ -2963,6 +2968,12 @@ impl LoginConfigHandler {
         let config = self.load_config();
         self.remember = !config.password.is_empty();
         self.config = config;
+        #[cfg(all(feature = "flutter", target_os = "windows", target_arch = "x86_64"))]
+        {
+            self.streaming_moonlight = conn_type == ConnType::DEFAULT_CONN
+                && switch_uuid.is_none()
+                && self.get_option(STREAMING_PREFERENCE) == "Y";
+        }
 
         let conn_token = conn_token
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
@@ -4850,7 +4861,13 @@ async fn send_login(
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
-    let msg_out = trust.login(msg_out).await?;
+    let mut msg_out = trust.login(msg_out).await?;
+    if trust.streaming_nonce != 0 {
+        if let Some(message::Union::LoginRequest(request)) = msg_out.union.as_mut() {
+            request.streaming_version = STREAMING_VERSION;
+            request.streaming_nonce = trust.streaming_nonce;
+        }
+    }
     peer.send(&msg_out).await
 }
 

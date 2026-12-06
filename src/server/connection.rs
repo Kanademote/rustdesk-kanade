@@ -1109,6 +1109,14 @@ impl Connection {
                     std::future::pending::<Option<Message>>().await
                 } => {
                     let Some(msg) = frame else {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if conn.requested_streaming() {
+                            let mut misc = Misc::new();
+                            misc.set_close_reason("Remote Sunshine capture stopped or permission was revoked. Reconnect without Moonlight streaming for a normal desktop session.".to_owned());
+                            let mut notice = Message::new();
+                            notice.set_misc(misc);
+                            let _ = time::timeout(Duration::from_millis(250), conn.stream.send(&notice)).await;
+                        }
                         conn.on_close("Private desktop capture stopped", false).await;
                         break;
                     };
@@ -2010,6 +2018,10 @@ impl Connection {
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
         let mut res = LoginResponse::new();
+        if self.requested_streaming() {
+            res.streaming_ack =
+                Some(self.streaming_ack(streaming_ack::Status::UNSUPPORTED, 0)).into();
+        }
         let mut pi = PeerInfo {
             username: username.clone(),
             version: VERSION.to_owned(),
@@ -2272,7 +2284,40 @@ impl Connection {
                         .into();
                     }
                     #[cfg(all(windows, target_arch = "x86_64"))]
-                    if rdm_capture::Capture::selected(self) {
+                    if self.requested_streaming() {
+                        use streaming_ack::Status;
+                        if self.lr.streaming_version == crate::client::STREAMING_VERSION
+                            && self.lr.streaming_nonce != 0
+                            && self.is_authed_remote_conn()
+                            && !self.from_switch
+                            && self.stream.is_secured()
+                        {
+                            let status = if !rdm_capture::Capture::policy_enabled() {
+                                Status::DISABLED
+                            } else if self.privacy_preparation.is_some() || wait_session_id_confirm
+                            {
+                                Status::UNAVAILABLE
+                            } else {
+                                match rdm_capture::Capture::prepare_negotiated(
+                                    self.display_idx,
+                                    pi.displays.get(self.display_idx),
+                                )
+                                .await
+                                {
+                                    Ok(capture) => {
+                                        self.rdm_capture = Some(capture);
+                                        Status::ACCEPTED
+                                    }
+                                    Err(e) => {
+                                        log::info!("Negotiated desktop capture unavailable: {e}");
+                                        Status::UNAVAILABLE
+                                    }
+                                }
+                            };
+                            res.streaming_ack =
+                                Some(self.streaming_ack(status, pi.current_display)).into();
+                        }
+                    } else if rdm_capture::Capture::selected(self) {
                         if !self.stream.is_secured() || self.privacy_preparation.is_some() {
                             self.send_login_error(
                                 "Private capture requires a secure desktop session",
@@ -2313,6 +2358,17 @@ impl Connection {
         }
         if !self.enroll_trusted_device(&mut res).await {
             return false;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self
+            .rdm_capture
+            .as_ref()
+            .is_some_and(rdm_capture::Capture::negotiated_permission_revoked)
+        {
+            self.rdm_capture = None;
+            if let Some(ack) = res.streaming_ack.as_mut() {
+                ack.status = streaming_ack::Status::UNAVAILABLE.into();
+            }
         }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
@@ -2902,6 +2958,20 @@ impl Connection {
         self.terminal_persistent = false;
     }
 
+    fn requested_streaming(&self) -> bool {
+        self.lr.streaming_version != 0 || self.lr.streaming_nonce != 0
+    }
+
+    fn streaming_ack(&self, status: streaming_ack::Status, display: i32) -> StreamingAck {
+        StreamingAck {
+            version: crate::client::STREAMING_VERSION,
+            nonce: self.lr.streaming_nonce,
+            status: status.into(),
+            display,
+            ..Default::default()
+        }
+    }
+
     // Approval and whitelist decisions must stay bound to the same controller identity and
     // session scope across authentication retries.
     fn login_scope_digest(lr: &LoginRequest) -> [u8; 32] {
@@ -2951,6 +3021,11 @@ impl Connection {
             }
             // Variants this build does not know execute as remote, so they latch as remote.
             None | Some(_) => push(b"remote"),
+        }
+        if lr.streaming_version != 0 || lr.streaming_nonce != 0 {
+            push(b"streaming");
+            push(&lr.streaming_version.to_le_bytes());
+            push(&lr.streaming_nonce.to_le_bytes());
         }
         hasher.finalize().into()
     }
@@ -7702,6 +7777,23 @@ mod test {
         };
         assert_ne!(scope(&first), scope(&terminal("")));
         assert_ne!(scope(&terminal("a")), scope(&terminal("b")));
+    }
+
+    #[test]
+    fn login_scope_does_not_acquire_or_change_streaming_on_retry() {
+        let mut request = LoginRequest::new();
+        let ordinary = Connection::login_scope_digest(&request);
+        request.streaming_version = crate::client::STREAMING_VERSION;
+        request.streaming_nonce = 42;
+        let streaming = Connection::login_scope_digest(&request);
+        assert_ne!(streaming, ordinary);
+        request.password = "retry".into();
+        assert_eq!(Connection::login_scope_digest(&request), streaming);
+        request.streaming_nonce += 1;
+        assert_ne!(Connection::login_scope_digest(&request), streaming);
+        request.streaming_nonce = 42;
+        request.streaming_version += 1;
+        assert_ne!(Connection::login_scope_digest(&request), streaming);
     }
 
     #[test]

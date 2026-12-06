@@ -1,4 +1,6 @@
 import 'dart:async';
+import '../../common/streaming_platform.dart';
+import 'streaming_settings.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -58,6 +60,7 @@ enum SettingsTabKey {
   display,
   account,
   printer,
+  streaming,
   about,
 }
 
@@ -80,6 +83,7 @@ class DesktopSettingPage extends StatefulWidget {
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
       SettingsTabKey.printer,
+    if (supportsMoonlightStreaming && !bind.isDisableSettings()) SettingsTabKey.streaming,
     SettingsTabKey.about,
   ];
 
@@ -187,6 +191,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final List<_TabInfo> settingTabs = <_TabInfo>[];
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.streaming:
+          settingTabs.add(_TabInfo(tab, 'Streaming settings', Icons.ondemand_video_outlined, Icons.ondemand_video));
+          break;
         case SettingsTabKey.general:
           settingTabs.add(_TabInfo(
               tab, 'General', Icons.settings_outlined, Icons.settings));
@@ -224,6 +231,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     final children = List<Widget>.empty(growable: true);
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
+        case SettingsTabKey.streaming:
+          children.add(StreamingSettings(onSecurity: DesktopSettingPage.tabKeys.contains(SettingsTabKey.safety) ? () => DesktopSettingPage.switch2page(SettingsTabKey.safety) : null));
+          break;
         case SettingsTabKey.general:
           children.add(const _General());
           break;
@@ -1046,6 +1056,15 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               block: locked,
               child: Column(children: [
                 permissions(context),
+                if (supportsMoonlightStreaming)
+                  SwitchListTile(
+                    title: Text(translate('Allow authorized Moonlight capture')),
+                    value: bind.mainGetOptionSync(key: 'streaming-allow-capture') == 'Y',
+                    onChanged: locked || isOptionFixed('streaming-allow-capture') ? null : (v) async {
+                      await bind.mainSetOption(key: 'streaming-allow-capture', value: v ? 'Y' : '');
+                      if (mounted) setState(() {});
+                    },
+                  ),
                 password(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())

@@ -1,0 +1,1 @@
+const supportsMoonlightStreaming = false;

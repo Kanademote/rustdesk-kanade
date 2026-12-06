@@ -339,6 +339,36 @@ impl Drop for SunshineProcess {
     }
 }
 
+pub(crate) fn verify_image(pid: u32, image: &Path) -> ResultType<()> {
+    SunshineProcess::open(pid, image)?.check_running()
+}
+
+pub(crate) fn verify_receiver(
+    pid: u32,
+    image: &Path,
+    port: u16,
+    pair_only: bool,
+) -> ResultType<()> {
+    let process = SunshineProcess::open(pid, image)?;
+    let ports = Ports::new(port)?;
+    let check = || -> ResultType<()> {
+        if pair_only {
+            process.check_running()?;
+            verify_port_owners(
+                &tcp_listeners()?,
+                pid,
+                &[("HTTP", ports.http), ("HTTPS", ports.https)],
+            )?;
+            process.check_running()
+        } else {
+            process.check_listeners(&ports)
+        }
+    };
+    check()?;
+    check_serverinfo(&ports)?;
+    check()
+}
+
 fn check_serverinfo(ports: &Ports) -> ResultType<()> {
     let response = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -423,11 +453,23 @@ fn tcp_listeners() -> ResultType<Vec<MIB_TCPROW_OWNER_PID>> {
 }
 
 fn verify_listeners(rows: &[MIB_TCPROW_OWNER_PID], pid: u32, ports: &Ports) -> ResultType<()> {
-    for (name, port) in [
-        ("HTTP", ports.http),
-        ("HTTPS", ports.https),
-        ("RTSP", ports.rtsp),
-    ] {
+    verify_port_owners(
+        rows,
+        pid,
+        &[
+            ("HTTP", ports.http),
+            ("HTTPS", ports.https),
+            ("RTSP", ports.rtsp),
+        ],
+    )
+}
+
+fn verify_port_owners(
+    rows: &[MIB_TCPROW_OWNER_PID],
+    pid: u32,
+    ports: &[(&str, u16)],
+) -> ResultType<()> {
+    for &(name, port) in ports {
         let mut found = false;
         for row in rows {
             if u16::from_be(row.dwLocalPort as u16) != port {

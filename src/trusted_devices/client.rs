@@ -16,6 +16,8 @@ pub struct Session {
     supported: bool,
     requested: bool,
     legacy: bool,
+    // Login requests on this stream all use the same nonce, including password retries.
+    pub(crate) streaming_nonce: u64,
 }
 
 impl Session {

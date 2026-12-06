@@ -1,5 +1,7 @@
 use crate::{common, loopback_gamestream, ui_session_interface::ConnectionRoundState};
-use base::message_proto::{video_frame, CaptureDisplays, PeerInfo, VideoFrame};
+use base::message_proto::{
+    streaming_ack::Status, video_frame, CaptureDisplays, PeerInfo, StreamingAck, VideoFrame,
+};
 use bytes::Bytes;
 use hbb_common::{
     anyhow::{anyhow, bail, Context},
@@ -106,8 +108,31 @@ impl Ingest {
             );
             return;
         }
-        let sink = Sink::spawn(round_state.clone(), round);
+        let round_state = round_state.clone();
+        let sink = Sink::spawn(move |pending, cancelled| {
+            run_child(pending, cancelled, round_state, round)
+        });
         *self = Self::Active { display, sink };
+    }
+
+    pub(super) fn start_negotiated(
+        &mut self,
+        display: i32,
+        round_state: &Arc<Mutex<ConnectionRoundState>>,
+        round: u32,
+        notice: impl Fn(&str) + Send + 'static,
+    ) {
+        if matches!(self, Self::Off) && current_round(round_state, round) {
+            let round_state = round_state.clone();
+            let sink = Sink::spawn(move |pending, cancelled| async move {
+                let result = run_negotiated(pending, cancelled, round_state.clone(), round).await;
+                if result.is_err() && current_round(&round_state, round) {
+                    notice("Moonlight streaming stopped or could not start. Check local Sunshine and the dedicated Moonlight profile. For ordinary RustDesk desktop capture, turn streaming off and reconnect.");
+                }
+                result
+            });
+            *self = Self::Active { display, sink };
+        }
     }
 
     pub(super) fn stop_if_switched(&mut self, display: i32) {
@@ -191,7 +216,7 @@ fn current_round(state: &Mutex<ConnectionRoundState>, round: u32) -> bool {
     state.lock().is_ok_and(|state| !state.is_round_gt(round))
 }
 
-fn eligible_peer(
+pub(super) fn eligible_peer(
     expected: &str,
     actual: &str,
     desktop: bool,
@@ -207,7 +232,7 @@ fn eligible_peer(
         && !common::is_direct_ip_access(expected)
 }
 
-fn authorized_display(info: &PeerInfo, display: i32) -> bool {
+fn valid_display(info: &PeerInfo, display: i32) -> bool {
     let Ok(index) = usize::try_from(display) else {
         return false;
     };
@@ -216,6 +241,30 @@ fn authorized_display(info: &PeerInfo, display: i32) -> bool {
             .displays
             .get(index)
             .is_some_and(|d| d.width > 0 && d.height > 0)
+}
+
+pub(super) fn negotiated_display(
+    nonce: u64,
+    ack: Option<&StreamingAck>,
+    info: &PeerInfo,
+) -> Result<i32, &'static str> {
+    let Some(ack) = ack else {
+        return Err("The remote RustDesk does not support Moonlight streaming. Connected to the RustDesk desktop only.");
+    };
+    if nonce == 0 || ack.nonce != nonce || ack.version != crate::client::STREAMING_VERSION {
+        return Err("The remote streaming response did not match this login. Connected to the RustDesk desktop only.");
+    }
+    match ack.status.enum_value() {
+        Ok(Status::ACCEPTED) if valid_display(info, ack.display) => Ok(ack.display),
+        Ok(Status::DISABLED) => Err("The remote device has not allowed streaming capture. Connected to the RustDesk desktop only."),
+        Ok(Status::UNAVAILABLE) => Err("Remote Sunshine capture is not available for this desktop. Connected to the RustDesk desktop only."),
+        Ok(Status::UNSUPPORTED) => Err("The remote device does not support this streaming session. Connected to the RustDesk desktop only."),
+        _ => Err("The remote device did not authorize a valid streaming display. Connected to the RustDesk desktop only."),
+    }
+}
+
+fn authorized_display(info: &PeerInfo, display: i32) -> bool {
+    valid_display(info, display)
         && serde_json::from_str::<serde_json::Value>(&info.platform_additions)
             .ok()
             .and_then(|additions| additions.get(SOURCE_MARKER)?.as_bool())
@@ -448,14 +497,18 @@ pub(super) struct Sink {
 }
 
 impl Sink {
-    fn spawn(round_state: Arc<Mutex<ConnectionRoundState>>, round: u32) -> Self {
+    fn spawn<F>(run: impl FnOnce(Arc<Pending>, oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: std::future::Future<Output = ResultType<()>> + Send + 'static,
+    {
         let pending = Arc::new(Pending::default());
         let finished = Arc::new(AtomicBool::new(false));
         let (stop, cancelled) = oneshot::channel();
         let task_pending = pending.clone();
         let task_finished = finished.clone();
+        let run = run(task_pending, cancelled);
         let task = tokio::spawn(async move {
-            let result = run_child(task_pending, cancelled, round_state, round).await;
+            let result = run.await;
             task_finished.store(true, Ordering::Release);
             if let Err(error) = result {
                 log::warn!("Loopback GameStream stopped: {error:#}");
@@ -495,6 +548,66 @@ async fn wait_for_stale_round(round_state: &Mutex<ConnectionRoundState>, round: 
     while current_round(round_state, round) {
         time::sleep(ROUND_CHECK_INTERVAL).await;
     }
+}
+
+async fn run_negotiated(
+    pending: Arc<Pending>,
+    mut cancel: oneshot::Receiver<()>,
+    round_state: Arc<Mutex<ConnectionRoundState>>,
+    round: u32,
+) -> ResultType<()> {
+    let Some(_lease) = (tokio::select! {
+        biased;
+        _ = &mut cancel => None,
+        _ = wait_for_stale_round(&round_state, round) => None,
+        lease = time::timeout(RECONNECT_LEASE_WAIT, async {
+            loop {
+                if let Some(lease) = Lease::try_acquire() {
+                    break lease;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }) => Some(lease.context("A local Sunshine ingest consumer is already active")?),
+    }) else {
+        return Ok(());
+    };
+    let (mut pipe, pid, port) = tokio::select! {
+        biased;
+        _ = &mut cancel => return Ok(()),
+        _ = wait_for_stale_round(&round_state, round) => return Ok(()),
+        endpoint = crate::streaming_control::open_ingest() => endpoint?,
+    };
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        || !current_round(&round_state, round)
+    {
+        return Ok(());
+    }
+    // Do not abandon a potentially in-flight CreateProcess. Take ownership, then reap on
+    // cancellation; the same process lease prevents a second launch during reconnect.
+    let mut player = crate::streaming_control::launch_player(pid, port).await?;
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancel => Ok(()),
+        _ = wait_for_stale_round(&round_state, round) => Ok(()),
+        status = player.wait() => {
+            let status = status.context("Cannot wait for Moonlight")?;
+            if !status.success() { bail!("Moonlight exited ({status})"); }
+            return Ok(());
+        }
+        written = async {
+            loop {
+                let packet = pending.next().await;
+                if !current_round(&round_state, round) {
+                    return Ok(());
+                }
+                packet.write(&mut pipe).await?;
+            }
+        } => written,
+    };
+    drop(pipe);
+    let stopped = player.kill().await.context("Cannot stop Moonlight");
+    result.context("Cannot write local Sunshine ingest")?;
+    stopped
 }
 
 async fn run_child(
@@ -661,6 +774,38 @@ mod tests {
             info.platform_additions = malformed.into();
             assert!(!authorized_display(&info, 1));
         }
+    }
+
+    #[test]
+    fn negotiated_display_requires_acceptance_for_the_same_round() {
+        let nonce = 42;
+        let mut ack = StreamingAck {
+            version: crate::client::STREAMING_VERSION,
+            status: Status::ACCEPTED.into(),
+            display: 0,
+            nonce,
+            ..Default::default()
+        };
+        let info = PeerInfo {
+            displays: vec![DisplayInfo {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(negotiated_display(nonce, Some(&ack), &info), Ok(0));
+        assert!(negotiated_display(nonce, None, &info).is_err());
+        assert!(negotiated_display(nonce + 1, Some(&ack), &info).is_err());
+        assert!(negotiated_display(0, Some(&ack), &info).is_err());
+        ack.version += 1;
+        assert!(negotiated_display(nonce, Some(&ack), &info).is_err());
+        ack.version = crate::client::STREAMING_VERSION;
+        ack.display = 1;
+        assert!(negotiated_display(nonce, Some(&ack), &info).is_err());
+        ack.display = 0;
+        ack.status = Status::DISABLED.into();
+        assert!(negotiated_display(nonce, Some(&ack), &info).is_err());
     }
 
     #[test]

@@ -10,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/streaming_platform.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
@@ -597,6 +598,19 @@ abstract class BasePeerCard extends StatelessWidget {
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
+      if (supportsMoonlightStreaming && peer.platform == kPeerPlatformWindows && !bind.isIncomingOnly()) {
+        menuItems.add(MenuEntrySwitch<String>(
+          switchType: SwitchType.scheckbox,
+          text: translate('Connect in streaming mode (Moonlight)'),
+          getter: () async => (await bind.mainGetPeerOption(id: peer.id, key: 'streaming-moonlight')) == 'Y',
+          setter: (value) async {
+            await bind.mainSetPeerOption(id: peer.id, key: 'streaming-moonlight', value: value ? 'Y' : '');
+            showToast(translate('Applies to the next desktop connection'));
+          },
+          padding: menuPadding,
+          dismissOnClicked: true,
+        ));
+      }
     }
     return menuItems;
   }

@@ -50,6 +50,8 @@ mod clipboard;
 pub mod core_main;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod loopback_gamestream;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod streaming_control;
 mod custom_server;
 mod lang;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
