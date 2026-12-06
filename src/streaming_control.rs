@@ -459,7 +459,14 @@ pub(crate) fn dispatch() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        rt.block_on(command(op.as_deref().and_then(OsStr::to_str).unwrap_or("")))
+        let op = op.as_deref().and_then(OsStr::to_str).unwrap_or("");
+        let result = rt.block_on(command(op));
+        if op == "pair" {
+            // A timed-out or abandoned PIN read can still block on stdin. The
+            // command has dropped its lease and child; this helper exits below.
+            rt.shutdown_background();
+        }
+        result
     })();
     if let Err(e) = result {
         let _ = report(json!({"ok":false,"error":e.to_string()}));
