@@ -53,7 +53,7 @@ const SUN: &str = "sunshine";
 const MOON: &str = "moonlight";
 const SERVICE: &str = "SunshineService";
 const SUN_TAG: &[u8] = b"KANADE_SUNSHINE_STREAM_IPC_V1";
-const MOON_TAG: &[u8] = b"RUSTDESK_LOOPBACK_CAPABILITIES_V1";
+
 const IO_LIMIT: Duration = Duration::from_secs(18);
 
 fn setting(key: &str) -> String {
@@ -110,9 +110,22 @@ fn ordinary() -> ResultType<()> {
     );
     Ok(())
 }
+#[derive(Debug)]
+pub(crate) struct SunshineServiceNotRegistered;
+
+impl SunshineServiceNotRegistered {
+    pub(crate) const TAG: &'static str = "streaming_sunshine_service_required";
+}
+impl std::fmt::Display for SunshineServiceNotRegistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Compatible Sunshine service is not registered")
+    }
+}
+impl std::error::Error for SunshineServiceNotRegistered {}
+
 fn broker_exe() -> ResultType<PathBuf> {
     let exe = if platform::is_process_running_as_system(std::process::id())? {
-        registered_image()?.context("Compatible Sunshine service is not registered")?
+        registered_image()?.ok_or(SunshineServiceNotRegistered)?
     } else {
         ordinary()?;
         configured(SUN)
@@ -265,32 +278,90 @@ fn ordinary_path(path: &Path) -> ResultType<PathBuf> {
     ensure!(trusted_exe(&normal)? == path, "Image identity changed");
     Ok(normal)
 }
-async fn player(pid: u32, port: u16, pair: bool) -> ResultType<Child> {
+#[derive(Clone, Copy, PartialEq)]
+enum PlayerAction {
+    Pair,
+    Stream,
+    List,
+}
+
+fn moonlight_args(action: PlayerAction, port: u16) -> Vec<String> {
+    let verb = match action {
+        PlayerAction::Pair => "pair",
+        PlayerAction::Stream => "stream",
+        PlayerAction::List => "list",
+    };
+    let mut args = vec![verb.to_owned(), format!("127.0.0.1:{port}")];
+    if action == PlayerAction::Stream {
+        args.extend(
+            [
+                "Desktop",
+                "--720",
+                "--fps",
+                "30",
+                "--bitrate",
+                "8000",
+                "--video-codec",
+                "H.264",
+                "--no-hdr",
+                "--no-yuv444",
+                "--audio-config",
+                "stereo",
+                "--display-mode",
+                "windowed",
+                "--no-quit-after",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    args
+}
+
+async fn player(pid: u32, port: u16, action: PlayerAction) -> ResultType<Child> {
     let exe = tokio::task::spawn_blocking(move || {
         ordinary()?;
-        verify_receiver(pid, &broker_exe()?, port, pair)?;
+        verify_receiver(pid, &broker_exe()?, port, action != PlayerAction::Stream)?;
         let exe = configured(MOON).context("Select Moonlight in Streaming settings")?;
-        ordinary_path(&compatible(&exe, MOON_TAG)?)
+        ordinary_path(&trusted_exe(&exe)?)
     })
     .await??;
     let mut c = Command::new(&exe);
     c.current_dir(exe.parent().context("Missing Moonlight directory")?)
-        .args([
-            "--rustdesk-loopback",
-            if pair { "pair" } else { "stream" },
-            &format!("127.0.0.1:{port}"),
-        ]);
-    if !pair {
-        c.arg("Desktop");
-    }
+        .args(moonlight_args(action, port));
     Ok(c.stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if action == PlayerAction::List {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?)
 }
 pub(crate) async fn launch_player(pid: u32, port: u16) -> ResultType<Child> {
-    player(pid, port, false).await
+    player(pid, port, PlayerAction::Stream).await
+}
+
+async fn confirm_pair(pid: u32, port: u16) -> ResultType<()> {
+    // Stock Moonlight can exit successfully after dismissing an error dialog. Its
+    // list command instead requires a paired client and fetches the HTTPS app list.
+    let output = timeout(
+        Duration::from_secs(40),
+        player(pid, port, PlayerAction::List)
+            .await?
+            .wait_with_output(),
+    )
+    .await
+    .context("Moonlight pairing check timed out")??;
+    ensure!(
+        output.status.success()
+            && output
+                .stdout
+                .split(|b| *b == b'\n')
+                .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == b"Desktop"),
+        "Moonlight did not confirm pairing with the local desktop"
+    );
+    Ok(())
 }
 
 struct OwnedHandle(HANDLE);
@@ -414,14 +485,18 @@ async fn command(op: &str) -> ResultType<()> {
     ordinary()?;
     match op {
         "paths" => {
-            let resolve = |n, tag| {
+            let resolve = |n| {
                 let path = configured(n);
-                let supported = path.as_ref().is_some_and(|p| compatible(p, tag).is_ok());
+                let supported = path.as_ref().is_some_and(|p| {
+                    if n == SUN {
+                        compatible(p, SUN_TAG).is_ok()
+                    } else {
+                        trusted_exe(p).is_ok()
+                    }
+                });
                 json!({"path":path,"compatible":supported})
             };
-            return report(
-                json!({"ok":true,"sunshine":resolve(SUN,SUN_TAG),"moonlight":resolve(MOON,MOON_TAG)}),
-            );
+            return report(json!({"ok":true,"sunshine":resolve(SUN),"moonlight":resolve(MOON)}));
         }
         "status" => {
             exchange("STATUS", false).await?;
@@ -429,7 +504,7 @@ async fn command(op: &str) -> ResultType<()> {
         "start" => manual_start().await?,
         "pair" => {
             let (_lease, pid, port) = exchange("PAIR", true).await?;
-            let mut child = player(pid, port, true).await?;
+            let mut child = player(pid, port, PlayerAction::Pair).await?;
             report(json!({"ok":true,"event":"pin"}))?;
             let mut input = tokio::io::stdin();
             let mut pin = [0u8; 5];
@@ -443,6 +518,7 @@ async fn command(op: &str) -> ResultType<()> {
                 .await
                 .context("Pairing timed out")??;
             ensure!(status.success(), "Moonlight pairing failed");
+            confirm_pair(pid, port).await?;
         }
         _ => bail!("Unknown streaming command"),
     }
@@ -478,6 +554,24 @@ pub(crate) fn dispatch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_moonlight_uses_public_cli_with_the_verified_loopback_target() {
+        assert_eq!(
+            moonlight_args(PlayerAction::Pair, PORT),
+            ["pair", "127.0.0.1:49000"]
+        );
+        assert_eq!(
+            moonlight_args(PlayerAction::List, PORT),
+            ["list", "127.0.0.1:49000"]
+        );
+        let args = moonlight_args(PlayerAction::Stream, PORT);
+        assert_eq!(&args[..3], ["stream", "127.0.0.1:49000", "Desktop"]);
+        assert!(
+            args.contains(&"--720".to_owned())
+                && !args.iter().any(|arg| arg.starts_with("--rustdesk-"))
+        );
+    }
+
     #[test]
     fn accepts_only_one_complete_local_ready_response() {
         assert_eq!(parse_ready("KDS1 READY 123 49000").unwrap(), (123, 49000));

@@ -2310,6 +2310,16 @@ impl Connection {
                                     }
                                     Err(e) => {
                                         log::info!("Negotiated desktop capture unavailable: {e}");
+                                        use crate::streaming_control::SunshineServiceNotRegistered;
+                                        if e.is::<SunshineServiceNotRegistered>() {
+                                            platform_additions.insert(
+                                                SunshineServiceNotRegistered::TAG.into(),
+                                                json!(true),
+                                            );
+                                            pi.platform_additions =
+                                                serde_json::to_string(&platform_additions)
+                                                    .unwrap_or_default();
+                                        }
                                         Status::UNAVAILABLE
                                     }
                                 }

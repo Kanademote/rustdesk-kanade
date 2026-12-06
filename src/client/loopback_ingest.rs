@@ -257,7 +257,18 @@ pub(super) fn negotiated_display(
     match ack.status.enum_value() {
         Ok(Status::ACCEPTED) if valid_display(info, ack.display) => Ok(ack.display),
         Ok(Status::DISABLED) => Err("The remote device has not allowed streaming capture. Connected to the RustDesk desktop only."),
-        Ok(Status::UNAVAILABLE) => Err("Remote Sunshine capture is not available for this desktop. Connected to the RustDesk desktop only."),
+        Ok(Status::UNAVAILABLE) => {
+            use crate::streaming_control::SunshineServiceNotRegistered;
+            let service_required = serde_json::from_str::<serde_json::Value>(&info.platform_additions)
+                .ok()
+                .and_then(|additions| additions.get(SunshineServiceNotRegistered::TAG)?.as_bool())
+                == Some(true);
+            if service_required {
+                Err("The remote device needs the compatible Sunshine Windows service installed and running. Connected to the RustDesk desktop only.")
+            } else {
+                Err("Remote Sunshine capture is not available for this desktop. Connected to the RustDesk desktop only.")
+            }
+        }
         Ok(Status::UNSUPPORTED) => Err("The remote device does not support this streaming session. Connected to the RustDesk desktop only."),
         _ => Err("The remote device did not authorize a valid streaming display. Connected to the RustDesk desktop only."),
     }
@@ -806,6 +817,56 @@ mod tests {
         ack.display = 0;
         ack.status = Status::DISABLED.into();
         assert!(negotiated_display(nonce, Some(&ack), &info).is_err());
+    }
+
+    #[test]
+    fn missing_sunshine_service_notice_requires_a_matching_unavailable_ack() {
+        const SERVICE_REQUIRED: &str = "The remote device needs the compatible Sunshine Windows service installed and running. Connected to the RustDesk desktop only.";
+        const GENERIC_UNAVAILABLE: &str = "Remote Sunshine capture is not available for this desktop. Connected to the RustDesk desktop only.";
+        let nonce = 42;
+        let mut ack = StreamingAck {
+            version: crate::client::STREAMING_VERSION,
+            status: Status::UNAVAILABLE.into(),
+            nonce,
+            ..Default::default()
+        };
+        let mut info = PeerInfo::new();
+        for additions in [
+            "",
+            "{",
+            r#"{"streaming_sunshine_service_required":"true"}"#,
+            r#"{"streaming_sunshine_service_required":false}"#,
+        ] {
+            info.platform_additions = additions.into();
+            assert_eq!(
+                negotiated_display(nonce, Some(&ack), &info),
+                Err(GENERIC_UNAVAILABLE)
+            );
+        }
+        info.platform_additions = r#"{"streaming_sunshine_service_required":true}"#.into();
+        assert_eq!(
+            negotiated_display(nonce, Some(&ack), &info),
+            Err(SERVICE_REQUIRED)
+        );
+        assert_ne!(
+            negotiated_display(nonce + 1, Some(&ack), &info),
+            Err(SERVICE_REQUIRED)
+        );
+        assert_ne!(
+            negotiated_display(nonce, None, &info),
+            Err(SERVICE_REQUIRED)
+        );
+        ack.version += 1;
+        assert_ne!(
+            negotiated_display(nonce, Some(&ack), &info),
+            Err(SERVICE_REQUIRED)
+        );
+        ack.version = crate::client::STREAMING_VERSION;
+        ack.status = Status::DISABLED.into();
+        assert_ne!(
+            negotiated_display(nonce, Some(&ack), &info),
+            Err(SERVICE_REQUIRED)
+        );
     }
 
     #[test]
