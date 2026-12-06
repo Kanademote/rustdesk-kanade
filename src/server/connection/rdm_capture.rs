@@ -293,7 +293,24 @@ mod desktop {
         let display = i32::try_from(source.index)?;
         let forward = async {
             loop {
-                let msg = read_frame(&mut output, display).await?;
+                let msg = match read_frame(&mut output, display).await {
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) =>
+                    {
+                        // The pipe can close just before the process exit becomes observable.
+                        if let Ok(Ok(status)) =
+                            time::timeout(Duration::from_millis(50), child.wait()).await
+                        {
+                            if let Some(code) = status.code() {
+                                log::warn!("Private desktop capture EOF: child exit code {code}");
+                            }
+                        }
+                        return Err(error);
+                    }
+                    result => result?,
+                };
                 tx.send(msg).await.context("Capture subscription closed")?;
             }
         };
