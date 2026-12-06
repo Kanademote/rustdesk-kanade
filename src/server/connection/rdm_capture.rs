@@ -272,14 +272,31 @@ mod desktop {
         }
     }
 
+    pub(super) fn capture_working_dir(exe: &std::path::Path) -> ResultType<&std::path::Path> {
+        let parent = exe.parent().context("Missing executable directory")?;
+        // Sunshine exits before emitting media with a verbatim current directory, though
+        // CreateProcess accepts the same prefix on the executable itself.
+        let cwd = parent
+            .to_str()
+            .and_then(|dir| dir.strip_prefix(r"\\?\"))
+            .map(std::path::Path::new)
+            .unwrap_or(parent);
+        ensure!(
+            std::fs::canonicalize(cwd)? == parent,
+            "Capture working directory must resolve to the executable directory"
+        );
+        Ok(cwd)
+    }
+
     async fn pump(exe: PathBuf, source: &Source, tx: &mpsc::Sender<Message>) -> ResultType<()> {
         ensure!(
             source.allowed() && interactive_process(),
             "Capture permission revoked"
         );
+        let cwd = capture_working_dir(&exe)?;
         let mut child = Command::new(&exe)
             .args(["--rustdesk-capture", "1280", "720", "30", "8000"])
-            .current_dir(exe.parent().context("Missing executable directory")?)
+            .current_dir(cwd)
             .env_remove(PEER)
             .env_remove(EXE)
             .env("RUSTDESK_CAPTURE_DISPLAY", &source.name)
@@ -339,6 +356,17 @@ mod tests {
         out.extend_from_slice(&321u32.to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn capture_launch_uses_an_ordinary_drive_working_directory() {
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let cwd = super::desktop::capture_working_dir(&exe).unwrap();
+        assert!(
+            matches!(cwd.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        );
+        assert_eq!(std::fs::canonicalize(cwd).unwrap(), exe.parent().unwrap());
     }
 
     #[tokio::test]
