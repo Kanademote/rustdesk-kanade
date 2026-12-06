@@ -30,11 +30,12 @@ use std::{
     time::Duration,
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT},
     Storage::FileSystem::{
         FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
     },
     System::{
+        Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
@@ -373,6 +374,16 @@ async fn manual_start() -> ResultType<()> {
             !existing_host()?,
             "Another Sunshine host is already running; it was not stopped"
         );
+        // Flutter waits for EOF on the control CLI's pipes. The resident must not inherit them.
+        for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if let Ok(handle) = unsafe { GetStdHandle(kind) } {
+                if !handle.is_invalid() {
+                    unsafe {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+                    }?;
+                }
+            }
+        }
         std::process::Command::new(&exe)
             .arg("--rustdesk-client")
             .arg(env::current_exe()?)
