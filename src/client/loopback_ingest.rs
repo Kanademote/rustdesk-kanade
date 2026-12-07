@@ -1,3 +1,4 @@
+use super::streaming_input;
 use crate::{common, loopback_gamestream, ui_session_interface::ConnectionRoundState};
 use base::message_proto::{
     streaming_ack::Status, video_frame, CaptureDisplays, PeerInfo, StreamingAck, VideoFrame,
@@ -10,7 +11,7 @@ use hbb_common::{
         self,
         io::{AsyncWrite, AsyncWriteExt},
         process::Command,
-        sync::{oneshot, Notify},
+        sync::{mpsc, oneshot, Notify},
         task::JoinHandle,
         time::{self, Duration},
     },
@@ -120,19 +121,34 @@ impl Ingest {
         display: i32,
         round_state: &Arc<Mutex<ConnectionRoundState>>,
         round: u32,
-        notice: impl Fn(&str) + Send + 'static,
-    ) {
+        input: Option<mpsc::Sender<streaming_input::Event>>,
+        notice: impl Fn(&str) + Send + Sync + 'static,
+    ) -> bool {
         if matches!(self, Self::Off) && current_round(round_state, round) {
             let round_state = round_state.clone();
             let sink = Sink::spawn(move |pending, cancelled| async move {
-                let result = run_negotiated(pending, cancelled, round_state.clone(), round).await;
+                let result = run_negotiated(
+                    pending,
+                    cancelled,
+                    round_state.clone(),
+                    round,
+                    input,
+                    &notice,
+                )
+                .await;
                 if result.is_err() && current_round(&round_state, round) {
                     notice("Moonlight streaming stopped or could not start. Check local Sunshine and the dedicated Moonlight profile. For ordinary RustDesk desktop capture, turn streaming off and reconnect.");
                 }
                 result
             });
             *self = Self::Active { display, sink };
+            return true;
         }
+        false
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
     }
 
     pub(super) fn stop_if_switched(&mut self, display: i32) {
@@ -566,6 +582,8 @@ async fn run_negotiated(
     mut cancel: oneshot::Receiver<()>,
     round_state: Arc<Mutex<ConnectionRoundState>>,
     round: u32,
+    input: Option<mpsc::Sender<streaming_input::Event>>,
+    notice: &(impl Fn(&str) + Send + Sync),
 ) -> ResultType<()> {
     let Some(_lease) = (tokio::select! {
         biased;
@@ -582,11 +600,18 @@ async fn run_negotiated(
     }) else {
         return Ok(());
     };
-    let (mut pipe, pid, port) = tokio::select! {
+    let (pipe, pid, port, interactive) = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(()),
         _ = wait_for_stale_round(&round_state, round) => return Ok(()),
-        endpoint = crate::streaming_control::open_ingest() => endpoint?,
+        endpoint = async {
+            if input.as_ref().is_some_and(|sender| !sender.is_closed()) {
+                crate::streaming_control::open_ingest_input().await
+            } else {
+                let (pipe, pid, port) = crate::streaming_control::open_ingest().await?;
+                Ok((pipe, pid, port, false))
+            }
+        } => endpoint?,
     };
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
         || !current_round(&round_state, round)
@@ -596,6 +621,16 @@ async fn run_negotiated(
     // Do not abandon a potentially in-flight CreateProcess. Take ownership, then reap on
     // cancellation; the same process lease prevents a second launch during reconnect.
     let mut player = crate::streaming_control::launch_player(pid, port).await?;
+    if !interactive
+        && input.as_ref().is_some_and(|sender| !sender.is_closed())
+        && current_round(&round_state, round)
+    {
+        notice(
+            "Local Sunshine does not support Moonlight keyboard and mouse. Streaming is view-only.",
+        );
+    }
+    let (reader, mut writer) = tokio::io::split(pipe);
+    let input = input.filter(|_| interactive);
     let result: std::io::Result<()> = tokio::select! {
         biased;
         _ = &mut cancel => Ok(()),
@@ -605,19 +640,25 @@ async fn run_negotiated(
             if !status.success() { bail!("Moonlight exited ({status})"); }
             return Ok(());
         }
+        received = async move {
+            match input {
+                Some(sender) => streaming_input::read_events(reader, sender).await,
+                None => std::future::pending().await,
+            }
+        } => received,
         written = async {
             loop {
                 let packet = pending.next().await;
                 if !current_round(&round_state, round) {
                     return Ok(());
                 }
-                packet.write(&mut pipe).await?;
+                packet.write(&mut writer).await?;
             }
         } => written,
     };
-    drop(pipe);
+    drop(writer);
     let stopped = player.kill().await.context("Cannot stop Moonlight");
-    result.context("Cannot write local Sunshine ingest")?;
+    result.context("Local Sunshine ingest pipe stopped")?;
     stopped
 }
 

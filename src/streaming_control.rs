@@ -331,6 +331,9 @@ fn open_pipe(exe: &Path) -> ResultType<(NamedPipeClient, u32)> {
 fn parse_ready(line: &str) -> ResultType<(u32, u16)> {
     let mut words = line.split(' ');
     ensure!(words.next() == Some("KDS1"), "Invalid Sunshine response");
+    if line == "KDS1 ERROR BAD_REQUEST" {
+        return Err(BrokerBadRequest.into());
+    }
     if words.next() != Some("READY") {
         let reason = words
             .next()
@@ -388,8 +391,28 @@ async fn exchange(request: &str, listener: bool) -> ResultType<(NamedPipeClient,
     .await
     .context("Sunshine did not become ready")?
 }
+#[derive(Debug)]
+struct BrokerBadRequest;
+impl std::fmt::Display for BrokerBadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sunshine: BAD_REQUEST")
+    }
+}
+impl std::error::Error for BrokerBadRequest {}
+
 pub(crate) async fn open_ingest() -> ResultType<(NamedPipeClient, u32, u16)> {
     exchange("INGEST", true).await
+}
+
+pub(crate) async fn open_ingest_input() -> ResultType<(NamedPipeClient, u32, u16, bool)> {
+    match exchange("INGEST_INPUT", true).await {
+        Ok((pipe, pid, port)) => Ok((pipe, pid, port, true)),
+        Err(e) if e.is::<BrokerBadRequest>() => {
+            let (pipe, pid, port) = open_ingest().await?;
+            Ok((pipe, pid, port, false))
+        }
+        Err(e) => Err(e),
+    }
 }
 pub(crate) async fn open_capture(display_name: &str) -> ResultType<NamedPipeClient> {
     let n = display_name
@@ -722,6 +745,21 @@ pub(crate) fn dispatch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_exact_unknown_request_reply_allows_a_video_only_retry() {
+        assert!(parse_ready("KDS1 ERROR BAD_REQUEST")
+            .unwrap_err()
+            .is::<BrokerBadRequest>());
+        for reply in [
+            "KDS1 ERROR DENIED",
+            "KDS1 ERROR PIPE_BUSY",
+            "KDS1 ERROR BAD_REQUEST extra",
+            "KDS1 OTHER BAD_REQUEST",
+        ] {
+            assert!(!parse_ready(reply).unwrap_err().is::<BrokerBadRequest>());
+        }
+    }
+
     #[test]
     fn finds_standard_installation_when_path_is_empty() {
         let root =

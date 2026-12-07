@@ -74,6 +74,9 @@ use std::{
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[path = "loopback_ingest.rs"]
 mod loopback_ingest;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[path = "streaming_input.rs"]
+mod streaming_input;
 
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
@@ -110,6 +113,8 @@ pub struct Remote<T: InvokeUiSession> {
     trusted_device: crate::trusted_devices::client::Session,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     loopback_ingest: loopback_ingest::Ingest,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    streaming_input: Option<streaming_input::Input>,
 }
 
 #[derive(Default)]
@@ -166,6 +171,8 @@ impl<T: InvokeUiSession> Remote<T> {
             trusted_device: Default::default(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             loopback_ingest: Default::default(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            streaming_input: None,
         }
     }
 
@@ -327,6 +334,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    let streaming_event = streaming_input::Input::recv(&mut self.streaming_input);
+                    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                    let streaming_event = std::future::pending::<()>();
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -363,6 +374,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
+                            }
+                        }
+                        _event = streaming_event => {
+                            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                            if !self.handle_streaming_input(_event, &mut peer).await {
+                                break;
                             }
                         }
                         _msg = rx_clip_client.recv() => {
@@ -462,7 +479,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                self.loopback_ingest.shutdown().await;
+                {
+                    // Do not replay held input after the transport has failed or been replaced.
+                    self.streaming_input = None;
+                    self.loopback_ingest.shutdown().await;
+                }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -792,11 +813,101 @@ impl<T: InvokeUiSession> Remote<T> {
         });
     }
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn streaming_input_current(&self, peer: &Stream, round: u32) -> bool {
+        self.is_connected
+            && self.trusted_device.streaming_nonce != 0
+            && self.handler.is_default()
+            && peer.is_secured()
+            && self
+                .handler
+                .server_keyboard_enabled
+                .read()
+                .is_ok_and(|allowed| *allowed)
+            && self
+                .handler
+                .connection_round_state
+                .lock()
+                .is_ok_and(|state| state.is_connected() && !state.is_round_gt(round))
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    async fn handle_streaming_input(
+        &mut self,
+        event: Option<streaming_input::Event>,
+        peer: &mut Stream,
+    ) -> bool {
+        let Some(input) = self.streaming_input.as_ref() else {
+            return true;
+        };
+        if !self.streaming_input_current(peer, input.round) {
+            self.streaming_input = None;
+            return true;
+        }
+        let Some(event) = event.filter(|_| self.loopback_ingest.is_active()) else {
+            return self.end_streaming_input(peer).await;
+        };
+        if self.handler.lc.read().map_or(true, |lc| lc.view_only.v) {
+            // UI updates this value before its disable-keyboard message reaches the loop.
+            // Do not send new events; keep only held state for release before that message.
+            return true;
+        }
+        let round = input.round;
+        let Some(input) = self.streaming_input.as_mut() else {
+            return true;
+        };
+        let messages = input.messages(event);
+        self.send_streaming_input(peer, round, messages).await
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    async fn end_streaming_input(&mut self, peer: &mut Stream) -> bool {
+        if let Some(mut input) = self.streaming_input.take() {
+            return self
+                .send_streaming_input(peer, input.round, input.release())
+                .await;
+        }
+        true
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    async fn send_streaming_input(
+        &mut self,
+        peer: &mut Stream,
+        round: u32,
+        messages: Vec<Message>,
+    ) -> bool {
+        // A framed send cancelled mid-message cannot safely be retried on this transport.
+        // A send error/timeout terminates the round instead of forwarding further input.
+        let sent = time::timeout(Duration::from_millis(500), async {
+            for message in messages {
+                if !self.streaming_input_current(peer, round) {
+                    break;
+                }
+                peer.send(&message).await?;
+            }
+            Ok::<(), hbb_common::anyhow::Error>(())
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
+        if !sent {
+            // Skip the ordinary KCP close frame; the send may have written a partial frame.
+            self.sent_close_reason = true;
+            self.streaming_notice("The RustDesk connection stopped while sending Moonlight input.");
+        }
+        sent
+    }
+
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
             Data::Close => {
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                self.loopback_ingest.stop();
+                {
+                    if !self.end_streaming_input(peer).await {
+                        return false;
+                    }
+                    self.loopback_ingest.stop();
+                }
                 self.send_close_reason(peer, "").await;
                 return false;
             }
@@ -871,12 +982,43 @@ impl<T: InvokeUiSession> Remote<T> {
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                         Some(misc::Union::SwitchDisplay(ref display)) => {
                             self.loopback_ingest.stop_if_switched(display.display);
+                            if !self.loopback_ingest.is_active()
+                                && !self.end_streaming_input(peer).await
+                            {
+                                return false;
+                            }
                         }
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                         Some(misc::Union::CaptureDisplays(ref displays)) => {
                             self.loopback_ingest.stop_if_capture_changed(displays);
+                            if !self.loopback_ingest.is_active()
+                                && !self.end_streaming_input(peer).await
+                            {
+                                return false;
+                            }
+                        }
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        Some(misc::Union::SwitchSidesRequest(_)) => {
+                            if !self.end_streaming_input(peer).await {
+                                return false;
+                            }
+                        }
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        Some(misc::Union::TogglePrivacyMode(ref privacy)) if privacy.on => {
+                            if !self.end_streaming_input(peer).await {
+                                return false;
+                            }
                         }
                         Some(misc::Union::Option(ref option)) => {
+                            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                            if (option.disable_keyboard.enum_value()
+                                == Ok(option_message::BoolOption::Yes)
+                                || option.privacy_mode.enum_value()
+                                    == Ok(option_message::BoolOption::Yes))
+                                && !self.end_streaming_input(peer).await
+                            {
+                                return false;
+                            }
                             if option.custom_fps > 0 {
                                 self.last_auto_fps = None;
                             }
@@ -1754,12 +1896,28 @@ impl<T: InvokeUiSession> Remote<T> {
                     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                     if self.is_connected {
                         self.loopback_ingest.offer_video(&vf);
+                        if !self.loopback_ingest.is_active()
+                            && !self.end_streaming_input(peer).await
+                        {
+                            return false;
+                        }
                     }
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
                         self.handler.adapt_size();
                         self.send_toggle_virtual_display_msg(peer).await;
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        if self.streaming_input.is_some()
+                            && self
+                                .handler
+                                .lc
+                                .read()
+                                .is_ok_and(|lc| lc.get_toggle_option("privacy-mode"))
+                            && !self.end_streaming_input(peer).await
+                        {
+                            return false;
+                        }
                         self.send_toggle_privacy_mode_msg(peer).await;
                     }
                     self.video_format = CodecFormat::from(&vf);
@@ -1810,7 +1968,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..
                     } => {
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        self.loopback_ingest.stop_if_active();
+                        {
+                            // Login is no longer valid; do not submit even held releases.
+                            self.streaming_input = None;
+                            self.loopback_ingest.stop_if_active();
+                        }
                         if !self.handler.handle_login_error(&err) {
                             return false;
                         }
@@ -1834,7 +1996,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 streaming_ack.as_ref(),
                                 &pi,
                             ) {
-                                Ok(display) => Some(display),
+                                Ok(display) => Some((
+                                    display,
+                                    streaming_input::Display::from_peer(&pi, display),
+                                )),
                                 Err(notice) => {
                                     self.streaming_notice(notice);
                                     None
@@ -1910,12 +2075,24 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.is_connected = true;
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                         {
-                            if let Some(display) = streaming_display {
+                            if let Some((display, input_display)) = streaming_display {
+                                let keyboard_allowed = self.streaming_input_current(peer, _round)
+                                    && self.handler.lc.read().is_ok_and(|lc| !lc.view_only.v);
+                                let (input, sender) = if let Some(input_display) =
+                                    input_display.filter(|_| keyboard_allowed)
+                                {
+                                    let (input, sender) =
+                                        streaming_input::Input::new(input_display, _round);
+                                    (Some(input), Some(sender))
+                                } else {
+                                    (None, None)
+                                };
                                 let handler = self.handler.clone();
-                                self.loopback_ingest.start_negotiated(
+                                if self.loopback_ingest.start_negotiated(
                                     display,
                                     &self.handler.connection_round_state,
                                     _round,
+                                    sender,
                                     move |notice| {
                                         handler.msgbox(
                                             "custom-error-streaming",
@@ -1924,7 +2101,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                             "",
                                         )
                                     },
-                                );
+                                ) {
+                                    if input.is_none() {
+                                        self.streaming_notice("Keyboard and mouse are unavailable for this Moonlight session. Streaming is view-only.");
+                                    }
+                                    self.streaming_input = input;
+                                }
                             } else if self.trusted_device.streaming_nonce == 0 {
                                 self.loopback_ingest.start_after_login(
                                     ingest_display,
@@ -2390,6 +2572,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         match p.permission.enum_value() {
                             Ok(Permission::Keyboard) => {
                                 *self.handler.server_keyboard_enabled.write().unwrap() = p.enabled;
+                                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                                if !p.enabled && self.streaming_input.take().is_some() {
+                                    self.streaming_notice("The remote device disabled keyboard and mouse. Moonlight remains view-only until you reconnect.");
+                                }
                                 #[cfg(feature = "flutter")]
                                 #[cfg(not(target_os = "ios"))]
                                 crate::flutter::update_text_clipboard_required();
@@ -2443,7 +2629,17 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                        self.loopback_ingest.stop_if_switched(s.display);
+                        {
+                            self.loopback_ingest.stop_if_switched(s.display);
+                            if self
+                                .streaming_input
+                                .as_ref()
+                                .is_some_and(|input| !input.display.matches_switch(&s))
+                                && !self.end_streaming_input(peer).await
+                            {
+                                return false;
+                            }
+                        }
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
@@ -2473,6 +2669,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        if matches!(
+                            &notification.union,
+                            Some(back_notification::Union::PrivacyModeState(state))
+                                if matches!(state.enum_value(),
+                                    Ok(back_notification::PrivacyModeState::PrvOnSucceeded
+                                        | back_notification::PrivacyModeState::PrvOnByOther))
+                        ) {
+                            self.streaming_input = None;
+                            self.loopback_ingest.stop_if_active();
+                        }
                         if !self.handle_back_notification(notification).await {
                             return false;
                         }
@@ -2573,6 +2780,10 @@ impl<T: InvokeUiSession> Remote<T> {
                             .unwrap()
                             .consume_switch_back_permission();
                         if allow_switch_back {
+                            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                            if !self.end_streaming_input(peer).await {
+                                return false;
+                            }
                             self.handler.switch_back(&self.handler.get_id());
                         } else {
                             log::warn!(
@@ -2586,6 +2797,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.lc.write().unwrap().supported_encoding = e;
                     }
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
+                        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                        if self
+                            .streaming_input
+                            .as_ref()
+                            .is_some_and(|input| !input.display.is_selected(d_idx))
+                            && !self.end_streaming_input(peer).await
+                        {
+                            return false;
+                        }
                         self.handler.set_current_display(d_idx);
                     }
                     _ => {}
@@ -2680,6 +2900,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    if self
+                        .streaming_input
+                        .as_ref()
+                        .is_some_and(|input| !input.display.unchanged(&pi))
+                        && !self.end_streaming_input(peer).await
+                    {
+                        return false;
+                    }
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
                 }
