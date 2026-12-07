@@ -30,7 +30,10 @@ use std::{
     time::Duration,
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT},
+    Foundation::{
+        CloseHandle, SetHandleInformation, ERROR_PIPE_BUSY, HANDLE, HANDLE_FLAGS,
+        HANDLE_FLAG_INHERIT,
+    },
     Storage::FileSystem::{
         FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
     },
@@ -59,7 +62,35 @@ const IO_LIMIT: Duration = Duration::from_secs(18);
 fn setting(key: &str) -> String {
     LocalConfig::get_option_from_file(key)
 }
-fn configured(name: &str) -> Option<PathBuf> {
+fn local_path(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn expand_search_path(value: &str) -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{core::PCWSTR, Win32::System::Environment::ExpandEnvironmentStringsW};
+    if !value.contains('%') {
+        return value.into();
+    }
+    let input: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    let size = unsafe { ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()), None) };
+    if size > 0 && size <= 32768 {
+        let mut output = vec![0; size as usize];
+        let written =
+            unsafe { ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()), Some(&mut output)) };
+        if written > 0 && written <= size {
+            return std::ffi::OsString::from_wide(&output[..written as usize - 1]);
+        }
+    }
+    value.into()
+}
+
+fn discover(name: &str) -> Option<(PathBuf, &'static str)> {
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        RegKey,
+    };
     let key = match name {
         SUN => "streaming-sunshine-path",
         MOON => "streaming-moonlight-path",
@@ -67,10 +98,77 @@ fn configured(name: &str) -> Option<PathBuf> {
     };
     let selected = setting(key);
     if !selected.is_empty() {
-        return Some(PathBuf::from(selected));
+        return Some((PathBuf::from(selected), "manual"));
     }
     let file = format!("{name}.exe");
-    env::split_paths(&env::var_os("PATH")?).filter(|dir|dir.is_absolute() && matches!(dir.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))).map(|dir|dir.join(&file)).find(|p|p.is_file())
+    let on_path = |paths: &OsStr| {
+        env::split_paths(paths)
+            .filter(|p| local_path(p))
+            .map(|p| p.join(&file))
+            .find(|p| p.is_file())
+    };
+    if let Some(p) = env::var_os("PATH").and_then(|v| on_path(&v)) {
+        return Some((p, "path"));
+    }
+    // Explorer or an already-running GUI may have inherited PATH before the installer updated it.
+    for (hive, subkey) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
+    ] {
+        if let Some(p) = RegKey::predef(hive)
+            .open_subkey(subkey)
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("Path").ok())
+            .and_then(|v| on_path(&expand_search_path(&v)))
+        {
+            return Some((p, "path"));
+        }
+    }
+    if name == SUN {
+        if let Ok(Some(p)) = registered_image() {
+            return Some((ordinary_path(&p).ok()?, "installed"));
+        }
+    }
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let app = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{file}");
+        if let Some(p) = RegKey::predef(hive)
+            .open_subkey(app)
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("").ok())
+            .map(|v| PathBuf::from(v.trim().trim_matches('"')))
+            .filter(|p| local_path(p) && p.is_file())
+        {
+            return Some((p, "installed"));
+        }
+    }
+    installed_in(
+        name,
+        ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+            .iter()
+            .filter_map(env::var_os)
+            .map(PathBuf::from),
+    )
+    .map(|p| (p, "installed"))
+}
+
+fn installed_in(name: &str, roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let relative = match name {
+        MOON => "Moonlight Game Streaming/Moonlight.exe",
+        SUN => "Sunshine/sunshine.exe",
+        _ => return None,
+    };
+    roots
+        .into_iter()
+        .filter(|p| local_path(p))
+        .map(|p| p.join(relative))
+        .find(|p| p.is_file())
+}
+
+fn configured(name: &str) -> Option<PathBuf> {
+    discover(name).map(|(path, _)| path)
 }
 // Ability marker, not a signature. Never execute a discovered program to identify its role.
 fn has_marker(path: &Path, tag: &[u8]) -> ResultType<bool> {
@@ -141,9 +239,11 @@ fn registered_image() -> ResultType<Option<PathBuf>> {
     {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).context("Cannot read Sunshine Service registration"),
     };
-    let raw: String = svc.get_value("ImagePath")?;
+    let raw: String = svc
+        .get_value("ImagePath")
+        .context("Cannot read Sunshine Service executable path")?;
     let raw = raw.trim();
     let path = Path::new(
         raw.strip_prefix('"')
@@ -162,6 +262,32 @@ fn registered_image() -> ResultType<Option<PathBuf>> {
             .join("sunshine.exe"),
     )?))
 }
+#[derive(Debug, PartialEq, Eq)]
+enum BrokerPipeUnavailable {
+    NotFound,
+    Busy,
+}
+
+impl std::fmt::Display for BrokerPipeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "Sunshine broker is not ready in this console session",
+            Self::Busy => "Sunshine broker pipe is busy; try again",
+        })
+    }
+}
+impl std::error::Error for BrokerPipeUnavailable {}
+
+fn broker_pipe_open_error(error: io::Error) -> hbb_common::anyhow::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        BrokerPipeUnavailable::NotFound.into()
+    } else if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) {
+        BrokerPipeUnavailable::Busy.into()
+    } else {
+        hbb_common::anyhow::Error::new(error).context("Cannot open the Sunshine broker pipe")
+    }
+}
+
 fn open_pipe(exe: &Path) -> ResultType<(NamedPipeClient, u32)> {
     let session = platform::get_current_process_session_id()
         .filter(|s| *s != 0)
@@ -175,12 +301,15 @@ fn open_pipe(exe: &Path) -> ResultType<(NamedPipeClient, u32)> {
         .share_mode(0)
         .custom_flags(FILE_FLAG_OVERLAPPED.0)
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(format!(r"\\.\pipe\Kanademote.Sunshine.Stream.v1.{session}"))?;
+        .open(format!(r"\\.\pipe\Kanademote.Sunshine.Stream.v1.{session}"))
+        .map_err(broker_pipe_open_error)?;
     let h = HANDLE(file.as_raw_handle());
     let (mut pid, mut sid) = (0, 0);
     unsafe {
-        GetNamedPipeServerProcessId(h, &mut pid)?;
-        GetNamedPipeServerSessionId(h, &mut sid)?;
+        GetNamedPipeServerProcessId(h, &mut pid)
+            .context("Cannot identify the Sunshine broker process")?;
+        GetNamedPipeServerSessionId(h, &mut sid)
+            .context("Cannot identify the Sunshine broker session")?;
     }
     ensure!(
         sid == session && pid != 0,
@@ -192,9 +321,10 @@ fn open_pipe(exe: &Path) -> ResultType<(NamedPipeClient, u32)> {
             "System RustDesk requires an installed Sunshine broker"
         );
     }
-    verify_image(pid, exe)?;
+    verify_image(pid, exe).context("Cannot verify the running Sunshine broker executable")?;
     Ok((
-        unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?,
+        unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+            .context("Cannot initialize the Sunshine broker pipe")?,
         pid,
     ))
 }
@@ -222,11 +352,15 @@ async fn exchange(request: &str, listener: bool) -> ResultType<(NamedPipeClient,
         let (mut stream, broker) = open_pipe(&exe)?;
         stream
             .write_all(format!("KDS1 {request}\n").as_bytes())
-            .await?;
+            .await
+            .context("Cannot send the request to the Sunshine broker")?;
         // No buffered reader: the first RDM1 header immediately follows READY on this same handle.
         let mut bytes = Vec::new();
         loop {
-            let b = stream.read_u8().await?;
+            let b = stream
+                .read_u8()
+                .await
+                .context("Cannot read the Sunshine broker response")?;
             if b == b'\n' {
                 break;
             }
@@ -241,7 +375,8 @@ async fn exchange(request: &str, listener: bool) -> ResultType<(NamedPipeClient,
             ensure!(port == PORT, "Unexpected loopback port");
             let pairing = request == "PAIR";
             tokio::task::spawn_blocking(move || verify_receiver(pid, &exe, port, pairing))
-                .await??;
+                .await?
+                .context("Cannot verify the local Sunshine worker and listeners")?;
         } else {
             ensure!(port == 0, "Unexpected broker reply");
             if request == "STATUS" || request.starts_with("PIN ") {
@@ -394,6 +529,32 @@ fn existing_host() -> ResultType<bool> {
         }
     }
 }
+fn service_start_error(error: windows_service::Error) -> hbb_common::anyhow::Error {
+    let message = match &error {
+        windows_service::Error::Winapi(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            "Starting Sunshine Service requires permission. Start it from Windows Services as an administrator, then retry."
+        }
+        _ => "Cannot start Sunshine Service",
+    };
+    hbb_common::anyhow::Error::new(error).context(message)
+}
+
+async fn wait_for_broker() -> ResultType<()> {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match exchange("STATUS", false).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.is::<BrokerPipeUnavailable>() => {
+                    sleep(Duration::from_millis(350)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .context("Sunshine did not report ready in this console session; check that its broker is running and the console is unlocked")?
+}
+
 // Serialize the explicit start action across UI processes. Kept until the broker is ready.
 async fn manual_start() -> ResultType<()> {
     use winapi::um::{
@@ -417,8 +578,13 @@ async fn manual_start() -> ResultType<()> {
     ensure!(!handle.is_null(), "Cannot acquire startup lock");
     let _guard = OwnedHandle(HANDLE(handle.cast()));
     ensure!(error != 183, "Startup already in progress");
-    if exchange("STATUS", false).await.is_ok() {
-        return Ok(());
+    match exchange("STATUS", false).await {
+        Ok(_) => return Ok(()),
+        Err(e) => match e.downcast_ref::<BrokerPipeUnavailable>() {
+            Some(BrokerPipeUnavailable::NotFound) => (),
+            Some(BrokerPipeUnavailable::Busy) => return wait_for_broker().await,
+            None => return Err(e),
+        },
     }
     let exe = ordinary_path(&broker_exe()?)?;
     if let Some(installed) = registered_image()? {
@@ -426,16 +592,25 @@ async fn manual_start() -> ResultType<()> {
             installed == trusted_exe(&exe)?,
             "Another Sunshine installation owns the service"
         );
-        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-        let svc =
-            manager.open_service(SERVICE, ServiceAccess::QUERY_STATUS | ServiceAccess::START)?;
-        match svc.query_status()?.current_state {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .context("Cannot connect to Windows Service Control Manager")?;
+        let svc = manager
+            .open_service(SERVICE, ServiceAccess::QUERY_STATUS)
+            .context("Cannot open Sunshine Service for status")?;
+        match svc
+            .query_status()
+            .context("Cannot query Sunshine Service status")?
+            .current_state
+        {
             ServiceState::Stopped => {
                 ensure!(
                     !existing_host()?,
                     "Another Sunshine host is already running"
                 );
-                svc.start::<&OsStr>(&[])?;
+                let starter = manager
+                    .open_service(SERVICE, ServiceAccess::START)
+                    .map_err(service_start_error)?;
+                starter.start::<&OsStr>(&[]).map_err(service_start_error)?;
             }
             ServiceState::Running | ServiceState::StartPending => (),
             _ => bail!("Sunshine service is busy"),
@@ -464,16 +639,7 @@ async fn manual_start() -> ResultType<()> {
             .stderr(Stdio::null())
             .spawn()?;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        match exchange("STATUS", false).await {
-            Ok(_) => return Ok(()),
-            Err(e) if tokio::time::Instant::now() >= deadline => {
-                return Err(e.context("Sunshine did not report ready"))
-            }
-            Err(_) => sleep(Duration::from_millis(350)).await,
-        }
-    }
+    wait_for_broker().await
 }
 fn report(v: serde_json::Value) -> ResultType<()> {
     let mut out = io::stdout().lock();
@@ -486,7 +652,9 @@ async fn command(op: &str) -> ResultType<()> {
     match op {
         "paths" => {
             let resolve = |n| {
-                let path = configured(n);
+                let found = discover(n);
+                let source = found.as_ref().map(|(_, source)| *source);
+                let path = found.map(|(path, _)| path);
                 let supported = path.as_ref().is_some_and(|p| {
                     if n == SUN {
                         compatible(p, SUN_TAG).is_ok()
@@ -494,7 +662,7 @@ async fn command(op: &str) -> ResultType<()> {
                         trusted_exe(p).is_ok()
                     }
                 });
-                json!({"path":path,"compatible":supported})
+                json!({"path":path,"source":source,"compatible":supported})
             };
             return report(json!({"ok":true,"sunshine":resolve(SUN),"moonlight":resolve(MOON)}));
         }
@@ -555,6 +723,26 @@ pub(crate) fn dispatch() {
 mod tests {
     use super::*;
     #[test]
+    fn finds_standard_installation_when_path_is_empty() {
+        let root =
+            std::env::temp_dir().join(format!("rustdesk-stream-detect-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for (kind, dir, exe) in [
+            (SUN, "Sunshine", "sunshine.exe"),
+            (MOON, "Moonlight Game Streaming", "Moonlight.exe"),
+        ] {
+            let bin = root.join(dir).join(exe);
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(&bin, b"test only").unwrap();
+            assert_eq!(
+                installed_in(kind, [PathBuf::from("."), root.clone()]),
+                Some(bin)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn stock_moonlight_uses_public_cli_with_the_verified_loopback_target() {
         assert_eq!(
             moonlight_args(PlayerAction::Pair, PORT),
@@ -570,6 +758,42 @@ mod tests {
             args.contains(&"--720".to_owned())
                 && !args.iter().any(|arg| arg.starts_with("--rustdesk-"))
         );
+    }
+
+    #[test]
+    fn only_missing_and_busy_broker_pipes_are_temporary() {
+        for (error, expected) in [
+            (
+                io::Error::from(io::ErrorKind::NotFound),
+                BrokerPipeUnavailable::NotFound,
+            ),
+            (
+                io::Error::from_raw_os_error(ERROR_PIPE_BUSY.0 as i32),
+                BrokerPipeUnavailable::Busy,
+            ),
+        ] {
+            assert_eq!(
+                broker_pipe_open_error(error).downcast_ref::<BrokerPipeUnavailable>(),
+                Some(&expected)
+            );
+        }
+        let denied = broker_pipe_open_error(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!denied.is::<BrokerPipeUnavailable>());
+        assert_eq!(denied.to_string(), "Cannot open the Sunshine broker pipe");
+    }
+
+    #[test]
+    fn stopped_service_start_denial_points_to_windows_services() {
+        let denied = service_start_error(windows_service::Error::Winapi(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert!(denied
+            .to_string()
+            .contains("Windows Services as an administrator"));
+        let other = service_start_error(windows_service::Error::Winapi(io::Error::from(
+            io::ErrorKind::NotFound,
+        )));
+        assert_eq!(other.to_string(), "Cannot start Sunshine Service");
     }
 
     #[test]

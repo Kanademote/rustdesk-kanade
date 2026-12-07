@@ -37,7 +37,7 @@ class _StreamingSettingsState extends State<StreamingSettings> {
     super.dispose();
   }
   Future<Map<String, dynamic>> run(String verb) async {
-    final result = await Process.run(Platform.resolvedExecutable, ['--streaming-control', verb]);
+    final result = await Process.run(Platform.resolvedExecutable, ['--streaming-control', verb], stdoutEncoding: utf8);
     final reply = jsonDecode((result.stdout as String).trim()) as Map<String, dynamic>;
     if (result.exitCode != 0 || reply['ok'] != true) throw StateError(reply['error']?.toString() ?? translate('Streaming command failed'));
     return reply;
@@ -103,7 +103,7 @@ class _StreamingSettingsState extends State<StreamingSettings> {
       title: Text(label),
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         SelectableText(path ?? (selected.isEmpty ? translate('Not found on PATH') : selected)),
-        if (path != null) Text(translate(info['compatible'] == true ? (selected.isEmpty ? 'Detected on PATH' : 'Selected manually') : 'Incompatible streaming build')),
+        if (path != null) Text(translate(info['compatible'] == true ? (selected.isNotEmpty ? 'Selected manually' : info['source'] == 'installed' ? 'Installation Path' : 'Detected on PATH') : 'Incompatible streaming build')),
         Wrap(children: [TextButton(onPressed: busy ? null : () => action(() => savePath(name)), child: Text(translate('Edit'))),
           TextButton(onPressed: busy || selected.isEmpty ? null : () => action(() => savePath(name, clear: true)), child: Text(translate('Use PATH')))])
       ]),
